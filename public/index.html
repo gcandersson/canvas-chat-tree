@@ -102,6 +102,8 @@
       --file-other: #8a8f9c;
       --file-on: #ffffff;
       --file-link: #7a5cd6;
+      --file-node: #4262ff;
+      --file-note: #b8890a;
     }
 
     /* Light theme: neutral greys and white, no warm tones. */
@@ -554,6 +556,8 @@
     .file-icon.k-text { background: var(--file-text); }
     .file-icon.k-word { background: var(--file-word); }
     .file-icon.k-link { background: var(--file-link); }
+    .file-icon.k-node { background: var(--file-node); }
+    .file-icon.k-note { background: var(--file-note); }
     .link-url { margin: 0 0 6px; overflow-wrap: anywhere; }
     .link-url a { color: var(--accent); }
     .file-icon.big { min-width: 56px; height: 34px; font-size: 15px; border-radius: 6px; }
@@ -967,6 +971,68 @@
     .ctx-group:hover:not(:disabled) { background: none; text-decoration: underline; }
     .ctx-group .bar { display: inline-block; width: 10px; height: 10px; margin-right: 7px; border-radius: 3px; background: var(--node, var(--border-strong)); }
     .ctx-section { margin-top: 24px; }
+
+    /* Search */
+    .search-btn { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); min-width: 150px; justify-content: space-between; }
+    .search-btn kbd { font: inherit; font-size: 11px; padding: 0 5px; border: 1px solid var(--border-strong); border-radius: 4px; }
+    @media (max-width: 1500px) { .search-btn { min-width: 0; } .search-btn kbd { display: none; } }
+    .search-veil { position: fixed; inset: 0; z-index: 20; display: flex; justify-content: center; align-items: flex-start; padding: 64px 16px 16px; background: var(--shadow-1); }
+    .search {
+      width: min(640px, 100%);
+      max-height: min(560px, calc(100vh - 96px));
+      display: flex;
+      flex-direction: column;
+      background: var(--panel);
+      border: 1px solid var(--border-strong);
+      border-radius: 12px;
+      box-shadow: 0 16px 48px var(--shadow-3);
+      overflow: hidden;
+    }
+    .search-top { flex: none; display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--border); }
+    .search-top input {
+      flex: 1;
+      min-width: 0;
+      height: 34px;
+      padding: 0 10px;
+      font: inherit;
+      font-size: 15px;
+      color: var(--text);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    .search-top input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+    .search-scope { flex: none; display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+    .search-scope button { height: 32px; border: 0; border-radius: 0; font-size: 13px; }
+    .search-scope button.on { background: var(--primary-bg); color: var(--text); font-weight: 600; }
+    .search-state { padding: 14px 16px; color: var(--muted); display: flex; align-items: center; gap: 8px; }
+    .search-state.bad { color: var(--error); }
+    .search-list { flex: 1; overflow-y: auto; padding: 6px; }
+    .search-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      width: 100%;
+      height: auto;
+      padding: 8px 10px;
+      border: 0;
+      border-radius: 8px;
+      background: none;
+      text-align: left;
+      white-space: normal;
+    }
+    .search-item.on, .search-item:hover:not(:disabled) { background: var(--panel-3); }
+    .search-item .file-icon { margin-top: 2px; min-width: 40px; }
+    .search-item .body { min-width: 0; flex: 1; }
+    .search-item .label { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .search-item .where { font-weight: 400; font-size: 11px; color: var(--muted); margin-left: 6px; }
+    .search-item .snip { font-size: 13px; color: var(--text-soft); overflow-wrap: anywhere; }
+    .search-item mark { background: color-mix(in srgb, var(--accent) 35%, transparent); color: inherit; border-radius: 3px; padding: 0 1px; }
+    .search-foot { flex: none; padding: 6px 12px; font-size: 11px; color: var(--muted); border-top: 1px solid var(--border); }
+
+    /* The item a search result jumped to, for a moment */
+    @keyframes found { 0%, 60% { outline-color: var(--accent); } 100% { outline-color: transparent; } }
+    .found { outline: 4px solid transparent; outline-offset: 5px; animation: found 2s ease-out; }
 
     /* Toast: short messages about a whole-canvas action (Tidy and its undo) */
     .toast {
@@ -2184,6 +2250,108 @@
         </aside>`;
     }
 
+    // The search box: this canvas by default, or every canvas. Results show
+    // where the term was found, with the term marked; Enter or a click jumps there.
+    const SEARCH_FIELD = { prompt: 'prompt', reply: 'reply', note: 'note', name: 'file name', text: 'text', title: 'title' };
+    function SearchPalette({ canvasId, onPick, onClose }) {
+      const [q, setQ] = useState('');
+      const [everywhere, setEverywhere] = useState(false);
+      const [state, setState] = useState({ status: 'idle', results: [], error: null, more: false, forQ: '' });
+      const [active, setActive] = useState(0);
+      const [attempt, setAttempt] = useState(0);
+      const inputRef = useRef(null);
+      const listRef = useRef(null);
+      const term = q.trim();
+
+      useEffect(() => { inputRef.current.focus(); }, []);
+      useEffect(() => {
+        if (term.length < 2) { setState({ status: 'idle', results: [], error: null, more: false, forQ: '' }); return undefined; }
+        let current = true;
+        setState((prev) => ({ ...prev, status: 'loading', error: null }));
+        const timer = setTimeout(() => {
+          const scope = !everywhere && canvasId ? `&canvas_id=${canvasId}` : '';
+          api(`/api/search?q=${encodeURIComponent(term)}${scope}`).then(
+            (data) => { if (current) { setState({ status: 'ready', results: data.results, error: null, more: data.more, forQ: term }); setActive(0); } },
+            (err) => { if (current) setState({ status: 'error', results: [], error: err.message, more: false, forQ: term }); });
+        }, 250);
+        return () => { current = false; clearTimeout(timer); };
+      }, [term, everywhere, canvasId, attempt]);
+
+      // Keep the highlighted result in view while moving with the arrow keys.
+      useEffect(() => {
+        const el = listRef.current && listRef.current.children[active];
+        if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest' });
+      }, [active]);
+
+      const onKeyDown = (e) => {
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onClose(); }
+        else if (e.key === 'ArrowDown') { e.preventDefault(); setActive((a) => Math.min(state.results.length - 1, a + 1)); }
+        else if (e.key === 'ArrowUp') { e.preventDefault(); setActive((a) => Math.max(0, a - 1)); }
+        else if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); if (state.results[active]) onPick(state.results[active]); }
+      };
+
+      // The snippet with every occurrence of the term marked.
+      const marked = (text) => {
+        const parts = [];
+        const lower = text.toLowerCase();
+        const needle = state.forQ.toLowerCase();
+        let from = 0;
+        for (let at = needle ? lower.indexOf(needle) : -1; at !== -1; at = lower.indexOf(needle, from)) {
+          if (at > from) parts.push(text.slice(from, at));
+          parts.push(html`<mark>${text.slice(at, at + needle.length)}</mark>`);
+          from = at + needle.length;
+        }
+        parts.push(text.slice(from));
+        return parts;
+      };
+      const icon = (r) => (r.type === 'file' ? html`<${FileIcon} name=${r.label} />`
+        : r.type === 'link' ? html`<${FileIcon} link=${true} />`
+        : html`<span class=${'file-icon ' + (r.type === 'node' ? 'k-node' : 'k-note')} aria-hidden="true">${r.type === 'node' ? 'NODE' : 'NOTE'}</span>`);
+
+      let body;
+      if (term.length < 2) body = html`<div class="search-state">Type at least 2 characters. Searches prompts, replies, notes, file names and text, and links.</div>`;
+      else if (state.status === 'error') body = html`<div class="search-state bad"><span class="clip">Search failed: ${state.error}</span><button onClick=${() => setAttempt((a) => a + 1)}>Retry</button></div>`;
+      else if (state.status === 'loading' && state.results.length === 0) body = html`<div class="search-state"><${Spinner} label="Searching…" /></div>`;
+      else if (state.results.length === 0) body = html`<div class="search-state">Nothing found for “${state.forQ}” ${everywhere ? 'on any canvas' : 'on this canvas'}.${!everywhere ? ' Try “All canvases”.' : ''}</div>`;
+      else {
+        body = html`
+          <div class="search-list scroll" ref=${listRef} role="listbox">
+            ${state.results.map((r, i) => html`
+              <button key=${r.type + r.id} class=${'search-item' + (i === active ? ' on' : '')} role="option" aria-selected=${i === active} onMouseMove=${() => setActive(i)} onClick=${() => onPick(r)}>
+                ${icon(r)}
+                <span class="body">
+                  <div class="label">${r.field === 'name' || r.field === 'title' || r.field === 'prompt' || r.snippet === r.label ? marked(r.label) : (r.label || '(empty)')}<span class="where">${SEARCH_FIELD[r.field]}${everywhere ? ` · ${r.canvas_title}` : ''}</span></div>
+                  ${r.field !== 'name' && r.field !== 'title' && r.snippet !== r.label && html`<div class="snip">${marked(r.snippet)}</div>`}
+                </span>
+              </button>`)}
+          </div>`;
+      }
+
+      return html`
+        <div class="search-veil" onPointerDown=${(e) => { if (e.target === e.currentTarget) onClose(); }}>
+          <div class="search" role="dialog" aria-label="Search" onKeyDown=${onKeyDown}>
+            <div class="search-top">
+              <input
+                ref=${inputRef}
+                type="search"
+                placeholder="Search…"
+                aria-label="Search"
+                value=${q}
+                onInput=${(e) => setQ(e.target.value)}
+              />
+              <span class="search-scope" role="group" aria-label="Where to search">
+                <button class=${everywhere ? '' : 'on'} aria-pressed=${!everywhere} onClick=${() => { setEverywhere(false); inputRef.current.focus(); }}>This canvas</button>
+                <button class=${everywhere ? 'on' : ''} aria-pressed=${everywhere} onClick=${() => { setEverywhere(true); inputRef.current.focus(); }}>All canvases</button>
+              </span>
+            </div>
+            ${body}
+            <div class="search-foot">
+              ${state.status === 'loading' && state.results.length > 0 ? 'Searching… ' : ''}${state.results.length > 0 ? `${state.results.length}${state.more ? '+' : ''} ${state.results.length === 1 ? 'result' : 'results'} · ` : ''}↑ ↓ to move · Enter to jump · Esc to close
+            </div>
+          </div>
+        </div>`;
+    }
+
     function Composer({ composer, label, centred, canCancel, onChange, onSend, onCancel }) {
       const inputRef = useRef(null);
 
@@ -2530,6 +2698,9 @@
       const [streamTick, setStreamTick] = useState(0);  // bumped when a node drops from streaming to polling
       const [fileReaderId, setFileReaderId] = useState(null);     // file shown in the reader panel
       const [uploads, setUploads] = useState([]);                 // files on their way to the server
+      const [searchOpen, setSearchOpen] = useState(false);
+      const [jump, setJump] = useState(null);                     // { canvasId, type, id } a search result waiting to be shown
+      const [found, setFound] = useState(null);                   // { id, n } the item to highlight for a moment
       const [capture, setCapture] = useState(null);               // null, or { busy, text } / { error, retry } for a link or pasted note being added
       const [menuFor, setMenuFor] = useState(null);               // id of the bubble whose menu is open
       const [linking, setLinking] = useState(null);               // { kind, id, x, y, nodeId } while a connector is dragged from an attach handle
@@ -2781,7 +2952,7 @@
           // Trackpad pinch arrives as a wheel event with ctrlKey set; Ctrl or
           // Cmd + wheel is the same thing done by hand.
           const zoom = e.ctrlKey || e.metaKey;
-          const overPanel = e.target.closest('.composer, .reader, .minimap');
+          const overPanel = e.target.closest('.composer, .reader, .minimap, .search-veil');
 
           // Wheel deltas in pixels, whatever unit the device reports.
           let dx = e.deltaX;
@@ -2840,7 +3011,7 @@
       const drag = useRef(null);
       const onPointerDown = (e) => {
         if (e.button !== 0 && e.button !== 1) return;
-        if (e.target.closest('.card, .sticky, .filebub, .notice, .composer, .reader, .minimap, .toast')) return;
+        if (e.target.closest('.card, .sticky, .filebub, .notice, .composer, .reader, .minimap, .toast, .search-veil')) return;
         try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* pointer already gone */ }
         drag.current = { id: e.pointerId, startX: e.clientX, startY: e.clientY, lastX: e.clientX, lastY: e.clientY, moved: false };
       };
@@ -2955,6 +3126,18 @@
         window.addEventListener('keydown', onKey);
         return () => window.removeEventListener('keydown', onKey);
       }, [readerId, contextOpen, fileReaderId]);
+
+      // Cmd/Ctrl+K opens search from anywhere, also while typing in a field.
+      useEffect(() => {
+        const onKey = (e) => {
+          if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
+            e.preventDefault();
+            setSearchOpen((open) => !open);
+          }
+        };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+      }, []);
 
       // An empty canvas always shows the composer, centred.
       useEffect(() => {
@@ -4106,6 +4289,59 @@
         centreOn({ x: node.x + CARD_W / 2, y: node.y + (heights[id] || 200) / 2 });
       };
 
+      // -- Search: jump to a result ---------------------------------------------
+      // Switch canvas if needed, open any collapsed ancestor, pan and zoom to
+      // the item and highlight it for a moment.
+      const pickResult = (result) => {
+        setSearchOpen(false);
+        setJump({ canvasId: result.canvas_id, type: result.type, id: result.id });
+        if (result.canvas_id !== canvasId) setCanvasId(result.canvas_id);
+      };
+      const zoomTo = (rect) => {
+        const el = viewportRef.current;
+        const usable = readerOpenRef.current && el.clientWidth >= READER_WIDE ? el.clientWidth - READER_W : el.clientWidth;
+        setView((v) => {
+          // Close enough to read: at least 70%, and never so close that the item does not fit.
+          const fitK = Math.min((usable - 80) / rect.w, (el.clientHeight - 80) / rect.h);
+          const k = clamp(Math.max(v.k, 0.7), MIN_ZOOM, Math.max(MIN_ZOOM, Math.min(1, fitK)));
+          return { k, x: usable / 2 - (rect.x + rect.w / 2) * k, y: el.clientHeight / 2 - (rect.y + rect.h / 2) * k };
+        });
+      };
+      useEffect(() => {
+        if (!jump || doc.status !== 'ready' || !doc.canvas || doc.canvas.id !== jump.canvasId) return;
+        if (fitWhenMeasured.current) return; // the canvas has just loaded; wait for its first fit
+        const kind = jump.type === 'node' ? 'node' : jump.type;
+        if (kind === 'node') {
+          const node = byId.get(jump.id);
+          if (node) {
+            uncollapseAbove(node.id, false);
+            setSelectedId(node.id);
+            zoomTo({ x: node.x, y: node.y, w: CARD_W, h: heights[node.id] || 260 });
+          }
+        } else {
+          const item = findBubble(kind, jump.id);
+          if (item) {
+            if (item.node_id) uncollapseAbove(item.node_id, false);
+            const pos = stickyPosition(item, byId);
+            zoomTo({ x: pos.x, y: pos.y, w: kind === 'sticky' ? STICKY_W : FILE_W, h: stickyHeights[item.id] || (kind === 'sticky' ? 120 : FILE_H) });
+          }
+        }
+        setFound((prev) => ({ id: jump.id, n: (prev ? prev.n : 0) + 1 }));
+        setJump(null);
+      });
+      // The highlight is put on the element itself, once it is on screen
+      // (a node that was collapsed away is only drawn on the next render).
+      useEffect(() => {
+        if (!found) return undefined;
+        let el = null;
+        const start = setTimeout(() => {
+          el = document.querySelector(`[data-id="${found.id}"], [data-sticky="${found.id}"], [data-file="${found.id}"], [data-link="${found.id}"]`);
+          if (el) el.classList.add('found');
+        }, 60);
+        const stop = setTimeout(() => { if (el) el.classList.remove('found'); }, 2200);
+        return () => { clearTimeout(start); clearTimeout(stop); if (el) el.classList.remove('found'); };
+      }, [found]);
+
       // Everything a bubble needs for its context control, menu and attach handle.
       const bubbleCtx = (item) => {
         const node = item.node_id ? byId.get(item.node_id) : null;
@@ -4215,6 +4451,9 @@
               <span class="clip">Files on this canvas use ${formatBytes(storedBytes)} (over 200 MB)</span>
             </span>`}
           <span class="spacer"></span>
+          <button class="search-btn" onClick=${() => setSearchOpen(true)} disabled=${list.status !== 'ready'} title="Search this canvas or all canvases (Cmd/Ctrl+K)">
+            <span>Search</span><kbd>${/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘K' : 'Ctrl K'}</kbd>
+          </button>
           <button
             class="icon-only"
             onClick=${toggleTheme}
@@ -4354,6 +4593,8 @@
               <${UploadBubble} key=${'upload-' + u.key} upload=${u} x=${x} y=${y} onRetry=${retryUpload} onDismiss=${dismissUpload} />`)}
             ${showGhost && html`<div class="ghost" style=${{ left: composer.x + 'px', top: composer.y + 'px' }}>New node</div>`}
           </div>
+          ${searchOpen && html`
+            <${SearchPalette} canvasId=${ready ? doc.canvas.id : null} onPick=${pickResult} onClose=${() => setSearchOpen(false)} />`}
           ${overlay && html`<div class="overlay">${overlay}</div>`}
           ${ready && (attachPick
             ? html`<div class="toast"><span class="msg">Click a card to attach “${pickName}” to it</span><button onClick=${() => setAttachPick(null)}>Cancel</button></div>`

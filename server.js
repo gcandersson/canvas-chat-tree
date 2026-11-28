@@ -1666,6 +1666,71 @@ app.delete('/api/links/:id', async (req, res) => {
   res.json({ ok: true, id });
 });
 
+// --- Search ----------------------------------------------------------------
+
+const SEARCH_MIN_CHARS = 2;
+const SEARCH_MAX_CHARS = 200;
+const SEARCH_MAX_RESULTS = 50;
+
+// One SELECT per place a term can be found. rank 0 = titles and prompts,
+// rank 1 = body text. The match is a case-insensitive substring; strpos on
+// the lowered text also gives where it is, for the snippet (about 40
+// characters before the match and 120 from there on).
+function searchSource({ type, table, alias, field, column, label, rank, textFilter }) {
+  const hit = `strpos(lower(${column}), lower($1))`;
+  return `
+    (SELECT '${type}' AS type, ${alias}.id, ${alias}.canvas_id, c.title AS canvas_title, '${field}' AS field, ${rank} AS rank,
+            left(${label}, 120) AS label,
+            substring(${column} from greatest(1, ${hit} - 40) for 170) AS snippet,
+            ${hit} > 41 AS cut_start,
+            char_length(${column}) > greatest(1, ${hit} - 40) + 169 AS cut_end,
+            ${alias}.created_at
+       FROM ${table} ${alias}
+       JOIN canvases c ON c.id = ${alias}.canvas_id
+      WHERE ${textFilter ? `${textFilter} AND ` : ''}${hit} > 0
+        AND ($2::uuid IS NULL OR ${alias}.canvas_id = $2)
+      ORDER BY ${alias}.created_at DESC
+      LIMIT ${SEARCH_MAX_RESULTS})`;
+}
+
+const SEARCH_SQL = [
+  searchSource({ type: 'node', table: 'nodes', alias: 'n', field: 'prompt', column: 'n.prompt', label: 'n.prompt', rank: 0 }),
+  searchSource({ type: 'file', table: 'files', alias: 'f', field: 'name', column: 'f.name', label: 'f.name', rank: 0 }),
+  searchSource({ type: 'link', table: 'links', alias: 'l', field: 'title', column: 'l.title', label: 'COALESCE(l.title, l.url)', rank: 0, textFilter: 'l.title IS NOT NULL' }),
+  searchSource({ type: 'node', table: 'nodes', alias: 'n', field: 'reply', column: 'n.reply', label: 'n.prompt', rank: 1, textFilter: 'n.reply IS NOT NULL' }),
+  searchSource({ type: 'sticky', table: 'stickies', alias: 's', field: 'note', column: 's.content', label: "split_part(btrim(s.content), E'\\n', 1)", rank: 1 }),
+  searchSource({ type: 'file', table: 'files', alias: 'f', field: 'text', column: 'f.text_content', label: 'f.name', rank: 1, textFilter: 'f.text_content IS NOT NULL' }),
+  searchSource({ type: 'link', table: 'links', alias: 'l', field: 'text', column: 'l.text_content', label: 'COALESCE(l.title, l.url)', rank: 1, textFilter: 'l.text_content IS NOT NULL' }),
+].join('\n UNION ALL \n') + '\n ORDER BY rank ASC, created_at DESC';
+
+// GET /api/search?q=term&canvas_id=uuid (canvas_id optional: without it, every canvas).
+// Covers node prompts and replies, sticky text, file names and extracted
+// text, link titles and page text. At most 50 results, titles and prompts first.
+app.get('/api/search', async (req, res) => {
+  const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  if (q.length < SEARCH_MIN_CHARS) throw new HttpError(400, `Type at least ${SEARCH_MIN_CHARS} characters to search.`);
+  if (q.length > SEARCH_MAX_CHARS) throw new HttpError(400, `The search text is too long (max ${SEARCH_MAX_CHARS} characters).`);
+  const canvasId = req.query.canvas_id === undefined || req.query.canvas_id === '' ? null : requireUuid(req.query.canvas_id, 'canvas_id');
+
+  const { rows } = await pool.query(SEARCH_SQL, [q, canvasId]);
+  // An item found in two places (a prompt and its reply, a name and its text)
+  // is listed once, for its best match.
+  const seen = new Set();
+  const results = [];
+  for (const row of rows) {
+    const key = row.type + row.id;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    results.push({
+      type: row.type, id: row.id, canvas_id: row.canvas_id, canvas_title: row.canvas_title, field: row.field,
+      label: (row.label || '').replace(/\s+/g, ' ').trim(),
+      snippet: (row.cut_start ? '…' : '') + row.snippet.replace(/\s+/g, ' ').trim() + (row.cut_end ? '…' : ''),
+    });
+    if (results.length >= SEARCH_MAX_RESULTS) break;
+  }
+  res.json({ q, results, more: rows.length > results.length && results.length >= SEARCH_MAX_RESULTS });
+});
+
 // --- Fallbacks -------------------------------------------------------------
 
 // Unknown API routes get JSON, not the HTML page.
