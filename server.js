@@ -26,6 +26,7 @@ const MAX_PROMPT_CHARS = 20000;
 const MAX_STICKY_CHARS = 10000;
 const MAX_BATCH_POSITIONS = 5000;
 const MAX_INSTRUCTIONS_CHARS = 20000;
+const MAX_TITLE_CHARS = 200;             // canvas titles and folder names
 // Link bubbles: how a page is fetched.
 const LINK_MAX_URL_CHARS = 2000;
 const LINK_TIMEOUT_MS = 10000;
@@ -204,6 +205,18 @@ const SCHEMA_SQL = `
 
   CREATE INDEX IF NOT EXISTS links_canvas_id_idx ON links(canvas_id);
   CREATE INDEX IF NOT EXISTS links_node_id_idx ON links(node_id);
+
+  -- Folders group canvases in the sidebar. A canvas with folder_id null is
+  -- "Unfiled". Removing a folder never removes canvases: they become unfiled.
+  CREATE TABLE IF NOT EXISTS folders (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    name text NOT NULL,
+    position int NOT NULL DEFAULT 0,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+  );
+  ALTER TABLE canvases ADD COLUMN IF NOT EXISTS folder_id uuid NULL REFERENCES folders(id) ON DELETE SET NULL;
+  CREATE INDEX IF NOT EXISTS canvases_folder_id_idx ON canvases(folder_id);
 `;
 
 let schemaReady = false;
@@ -241,7 +254,7 @@ async function ensureSchema(attempt = 1) {
     );
 
     schemaReady = true;
-    console.log('[db] schema ready (canvases, nodes, stickies, files, links).');
+    console.log('[db] schema ready (canvases, nodes, stickies, files, links, folders).');
     backfillPdfText();
   } catch (err) {
     const delayMs = Math.min(30000, 1000 * 2 ** Math.min(attempt, 5));
@@ -823,7 +836,7 @@ app.use('/api', (req, res, next) => {
 
 app.get('/api/canvases', async (req, res) => {
   const { rows } = await pool.query(
-    `SELECT c.id, c.title, c.created_at, count(n.id)::int AS node_count,
+    `SELECT c.id, c.title, c.created_at, c.folder_id, count(n.id)::int AS node_count,
             (SELECT COALESCE(sum(f.size), 0)::float8 FROM files f WHERE f.canvas_id = c.id) AS file_bytes
        FROM canvases c
        LEFT JOIN nodes n ON n.canvas_id = c.id
@@ -838,19 +851,21 @@ app.post('/api/canvases', async (req, res) => {
   let title = null;
   if (body.title !== undefined && body.title !== null) {
     if (typeof body.title !== 'string') throw new HttpError(400, 'title must be a string.');
-    title = body.title.trim().slice(0, 200) || null;
+    title = body.title.trim().slice(0, MAX_TITLE_CHARS) || null;
   }
+  const folderId = body.folder_id === undefined || body.folder_id === null ? null : requireUuid(body.folder_id, 'folder_id');
+  if (folderId) await requireFolder(folderId);
   const { rows } = await pool.query(
-    `INSERT INTO canvases (title) VALUES (COALESCE($1, 'Untitled canvas'))
-     RETURNING id, title, created_at`,
-    [title]
+    `INSERT INTO canvases (title, folder_id) VALUES (COALESCE($1, 'Untitled canvas'), $2)
+     RETURNING id, title, created_at, folder_id`,
+    [title, folderId]
   );
   res.status(201).json(rows[0]);
 });
 
 app.get('/api/canvases/:id', async (req, res) => {
   const id = requireUuid(req.params.id, 'Canvas id');
-  const canvas = await pool.query('SELECT id, title, created_at, instructions FROM canvases WHERE id = $1', [id]);
+  const canvas = await pool.query('SELECT id, title, created_at, instructions, folder_id FROM canvases WHERE id = $1', [id]);
   if (canvas.rowCount === 0) throw new HttpError(404, 'Canvas not found.');
   const [nodes, stickies, files, links] = await Promise.all([
     pool.query('SELECT * FROM nodes WHERE canvas_id = $1 ORDER BY created_at ASC, id ASC', [id]),
@@ -862,24 +877,101 @@ app.get('/api/canvases/:id', async (req, res) => {
   res.json({ canvas: canvas.rows[0], nodes: nodes.rows, stickies: stickies.rows, files: files.rows, links: links.rows });
 });
 
-// Save the canvas instructions. Body: { instructions: string | null }.
+// A title or a folder name: a non-empty string, trimmed.
+function readName(value, label) {
+  if (typeof value !== 'string' || !value.trim()) throw new HttpError(400, `${label} must be a non-empty string.`);
+  const name = value.trim();
+  if (name.length > MAX_TITLE_CHARS) throw new HttpError(400, `${label} is too long (max ${MAX_TITLE_CHARS} characters).`);
+  return name;
+}
+
+async function requireFolder(folderId) {
+  const folder = await pool.query('SELECT id FROM folders WHERE id = $1', [folderId]);
+  if (folder.rowCount === 0) throw new HttpError(400, 'folder_id does not refer to a folder.');
+}
+
+// Partial update of a canvas: any of { title, instructions, folder_id }.
+// folder_id null moves the canvas to Unfiled.
 app.patch('/api/canvases/:id', async (req, res) => {
   const id = requireUuid(req.params.id, 'Canvas id');
   const body = req.body || {};
-  if (body.instructions === undefined) throw new HttpError(400, 'Nothing to update.');
-  if (body.instructions !== null && typeof body.instructions !== 'string') {
-    throw new HttpError(400, 'instructions must be a string or null.');
+  const sets = [];
+  const values = [id];
+  const set = (column, value) => { values.push(value); sets.push(`${column} = $${values.length}`); };
+
+  if (body.title !== undefined) set('title', readName(body.title, 'title'));
+  if (body.instructions !== undefined) {
+    if (body.instructions !== null && typeof body.instructions !== 'string') {
+      throw new HttpError(400, 'instructions must be a string or null.');
+    }
+    const instructions = body.instructions === null || body.instructions.trim() === '' ? null : body.instructions;
+    if (instructions && instructions.length > MAX_INSTRUCTIONS_CHARS) {
+      throw new HttpError(400, `instructions are too long (max ${MAX_INSTRUCTIONS_CHARS} characters).`);
+    }
+    set('instructions', instructions);
   }
-  const instructions = body.instructions === null || body.instructions.trim() === '' ? null : body.instructions;
-  if (instructions && instructions.length > MAX_INSTRUCTIONS_CHARS) {
-    throw new HttpError(400, `instructions are too long (max ${MAX_INSTRUCTIONS_CHARS} characters).`);
+  if (body.folder_id !== undefined) {
+    const folderId = body.folder_id === null ? null : requireUuid(body.folder_id, 'folder_id');
+    if (folderId) await requireFolder(folderId);
+    set('folder_id', folderId);
   }
+  if (sets.length === 0) throw new HttpError(400, 'Nothing to update.');
+
   const { rows } = await pool.query(
-    'UPDATE canvases SET instructions = $2 WHERE id = $1 RETURNING id, title, created_at, instructions',
-    [id, instructions]
+    `UPDATE canvases SET ${sets.join(', ')} WHERE id = $1 RETURNING id, title, created_at, instructions, folder_id`,
+    values
   );
   if (rows.length === 0) throw new HttpError(404, 'Canvas not found.');
   res.json(rows[0]);
+});
+
+// --- Folders ---------------------------------------------------------------
+
+app.get('/api/folders', async (req, res) => {
+  const { rows } = await pool.query('SELECT id, name, position, created_at, updated_at FROM folders ORDER BY position ASC, created_at ASC, id ASC');
+  res.json(rows);
+});
+
+// A new folder goes last.
+app.post('/api/folders', async (req, res) => {
+  const name = readName((req.body || {}).name, 'name');
+  const { rows } = await pool.query(
+    `INSERT INTO folders (name, position) VALUES ($1, (SELECT COALESCE(max(position), 0) + 1 FROM folders))
+     RETURNING id, name, position, created_at, updated_at`,
+    [name]
+  );
+  res.status(201).json(rows[0]);
+});
+
+// Rename a folder, or change its place in the list. Body: any of { name, position }.
+app.patch('/api/folders/:id', async (req, res) => {
+  const id = requireUuid(req.params.id, 'Folder id');
+  const body = req.body || {};
+  const sets = [];
+  const values = [id];
+  const set = (column, value) => { values.push(value); sets.push(`${column} = $${values.length}`); };
+  if (body.name !== undefined) set('name', readName(body.name, 'name'));
+  if (body.position !== undefined) {
+    if (!Number.isInteger(body.position)) throw new HttpError(400, 'position must be a whole number.');
+    set('position', body.position);
+  }
+  if (sets.length === 0) throw new HttpError(400, 'Nothing to update.');
+  const { rows } = await pool.query(
+    `UPDATE folders SET ${sets.join(', ')}, updated_at = now() WHERE id = $1 RETURNING id, name, position, created_at, updated_at`,
+    values
+  );
+  if (rows.length === 0) throw new HttpError(404, 'Folder not found.');
+  res.json(rows[0]);
+});
+
+// Removing a folder moves its canvases to Unfiled (the foreign key sets
+// folder_id to null). Canvases are never removed here.
+app.delete('/api/folders/:id', async (req, res) => {
+  const id = requireUuid(req.params.id, 'Folder id');
+  const moved = await pool.query('SELECT count(*)::int AS n FROM canvases WHERE folder_id = $1', [id]);
+  const { rowCount } = await pool.query('DELETE FROM folders WHERE id = $1', [id]);
+  if (rowCount === 0) throw new HttpError(404, 'Folder not found.');
+  res.json({ ok: true, id, canvases_unfiled: moved.rows[0].n });
 });
 
 // Save many node positions in one request (used by Tidy layout and its undo).

@@ -2,7 +2,7 @@
 
 An infinite canvas where every AI chat exchange is a node, and any node can be branched.
 
-![A canvas with one conversation split into colour-coded branches, sticky notes and a minimap](docs/canvas-overview.png)
+![A canvas with folders in the sidebar, one conversation split into colour-coded branches, and a PDF, a link, an image and sticky notes attached to it](docs/canvas-overview.png)
 
 ## Why
 
@@ -10,9 +10,11 @@ Linear chat gets messy when you think in branches. You ask a question, get an an
 
 canvas-chat-tree lays the conversation out as a tree on a canvas. Each exchange (your prompt plus the AI's reply) is a card. You can continue from any card or branch from it, and the AI only ever sees the path from the root to the card it is answering, never the sibling branches.
 
+You can also bring your own material: files, notes and links sit on the canvas as bubbles, and you decide which part of the conversation may use each one.
+
 ![Light theme: the active path highlighted while branching from a node](docs/canvas-branch.png)
 
-The screenshots show a demo canvas with invented content.
+The screenshots show a demo canvas with invented content and invented files.
 
 ## Features
 
@@ -24,6 +26,19 @@ The screenshots show a demo canvas with invented content.
 - A reload or a second tab mid-reply keeps the text written so far; a failed reply shows the error and a Retry button
 - **Expand** opens a reader panel with the full prompt and reply, a Copy button, and Continue and Branch
 
+**Your own material**
+
+- **File bubbles:** PDF, PNG, JPG, WEBP, GIF, TXT, MD, CSV and DOCX, up to 10 MB each. Add them with **+ File** or drag them onto the canvas; dropping onto a card attaches the file to it. Click a bubble to open it in the reader panel
+- **Link bubbles:** **+ Link** or paste a web address. The server fetches the page and keeps its readable text, with Refresh
+- **Sticky notes:** free on the canvas or attached to a card, in five colours
+- **Quick capture:** paste onto the canvas. Text becomes a sticky, a web address a link bubble, an image an image bubble, at the pointer and attached to the selected card
+- **Context mode** on every bubble: **Off**, **This branch** (the card it is attached to and everything below it) or **Whole canvas**
+- **Context chips** on each card show what that node can see
+- **What this node sees** in the reader panel lists every item, where it comes from, whether the AI gets it and, if not, why. It also shows what a finished reply actually used
+- **Canvas instructions:** free text the AI gets with every prompt on that canvas
+
+![The reader panel with "What this node sees": a link and a PDF from the branch, an image and a note from the whole canvas](docs/canvas-context.png)
+
 **Canvas**
 
 - Two-finger scroll or mouse wheel pans; pinch or Ctrl/Cmd + wheel zooms towards the cursor; fit to screen
@@ -34,17 +49,11 @@ The screenshots show a demo canvas with invented content.
 - Drag cards by their header; **Tidy** rearranges everything into a clean tree, with Undo
 - Dark and light themes; follows your system until you choose
 
-**Notes and context**
+**Finding and organising**
 
-- Sticky notes: free on the canvas or attached to a card, in five colours
-- Canvas instructions: free text the AI gets with every prompt on that canvas
-- Pin a sticky to send it to the AI as context for every prompt on that canvas; unpinned stickies are never sent
-
-![The Context panel with canvas instructions and one pinned note](docs/canvas-context.png)
-
-**Other**
-
-- Several canvases, with a switcher
+- **Search** (Cmd/Ctrl+K): prompts, replies, notes, file names and text (including Word and PDF), link titles and page text, on this canvas or all of them. Choosing a result jumps to it, opening collapsed branches and switching canvas if needed
+- **Folders** in a collapsible sidebar; drag a canvas onto a folder or use its menu. Deleting a folder moves its canvases to Unfiled
+- Click a canvas title to rename it
 - Optional password protection (HTTP Basic Auth)
 
 ## Live demo
@@ -56,9 +65,10 @@ There is no public demo. The author's own instance is password-protected, becaus
 - Node.js (22 or newer) + Express
 - Postgres, via the `pg` driver
 - Anthropic API, via `@anthropic-ai/sdk`, streamed to the page over Server-Sent Events
+- Uploads with `multer`; text from Word files with `mammoth` and from PDFs with `unpdf`; PDF page counts with `pdf-lib`; readable page text with `jsdom` and `@mozilla/readability`
 - Frontend: a single HTML file ([public/index.html](public/index.html)) using Preact + htm and micromark from esm.sh, with no build step
 
-The schema (three tables: `canvases`, `nodes` and `stickies`) is created automatically when the server starts. Schema changes are additive only.
+The schema (six tables: `canvases`, `nodes`, `stickies`, `files`, `links` and `folders`) is created automatically when the server starts. Schema changes are additive only. Uploaded files are stored in Postgres; each canvas shows how much it stores and warns above 200 MB.
 
 ## How the AI's context is built
 
@@ -66,10 +76,22 @@ For every prompt, the AI gets, in this order:
 
 1. A short base system prompt.
 2. The canvas instructions, if any.
-3. The pinned notes, newest first, up to 8,000 characters in total. The Context panel warns when a note does not fit and names it.
-4. The path: each ancestor's prompt and reply from the root down, ending with the new prompt.
+3. Everything set to **Whole canvas**, placed at the start of the conversation, before the first prompt.
+4. The path: each ancestor's prompt and reply from the root down, ending with the new prompt. Each node on the path carries the items attached to it with **This branch**, placed just before that node's prompt.
 
-Items 1 to 3 are sent as system blocks marked for prompt caching.
+Items attached to a sibling branch are never loaded. Attaching something to a node that already has a reply does not change that reply; it applies to new prompts from that node and below.
+
+PDFs are sent as documents and images as images. Notes, text files, Word text and link text are sent as labelled text (`[Note]`, `[File: name]`, `[Link: title]`).
+
+**Budget per prompt:** 40,000 characters of text, 3 PDFs (100 pages each), 5 images, and 20 MB of PDFs and images together. When there is more, the items closest to the node win and whole-canvas items go last. Whatever does not fit is left out whole, never cut short, and "What this node sees" names it with the reason.
+
+Items 1 to 3 are marked for prompt caching.
+
+## Safety notes
+
+- Uploaded files are never served as HTML. The type comes from the server's own table, browsers are told not to guess another one, and only PDFs and images are shown inline; everything else downloads.
+- A file's content is checked against its ending, so a renamed `.exe` is refused.
+- Link fetching accepts only http and https and refuses addresses that point to the server itself, private networks or cloud metadata, on every redirect and on the addresses the connection is actually made to. Limits: 3 redirects, 10 seconds, 2 MB, and only `text/html` and `text/plain`. Scripts on a fetched page are never run.
 
 ## Run locally
 
@@ -104,42 +126,73 @@ Open http://localhost:8080. `GET /api/health` returns `{ "ok": true, "db": true,
 3. From the repo folder, run `railway link` and choose the project and the app service, then `railway up`.
 4. Generate a public domain for the app service and open `/api/health` on it. The server listens on `PORT`.
 
-Set `APP_PASSWORD` before sharing the URL with anyone: without it, anybody who finds the page can spend your API credits.
+Railway picks the Node version from `engines` in `package.json` (22 or newer). Set `APP_PASSWORD` before sharing the URL with anyone: without it, anybody who finds the page can spend your API credits.
 
 ## API
+
+**Canvases and folders**
 
 | Method and path | What it does |
 | --- | --- |
 | `GET /api/health` | `{ ok, db, model }`. Always open, even with a password set |
-| `GET /api/canvases` | List canvases with `node_count`, newest first |
-| `POST /api/canvases` | Create a canvas. Body: `{ title? }` |
-| `GET /api/canvases/:id` | `{ canvas, nodes, stickies }` |
-| `PATCH /api/canvases/:id` | Save the canvas instructions. Body: `{ instructions }` |
+| `GET /api/canvases` | List canvases with `node_count`, `file_bytes` and `folder_id`, newest first |
+| `POST /api/canvases` | Create a canvas. Body: `{ title?, folder_id? }` |
+| `GET /api/canvases/:id` | `{ canvas, nodes, stickies, files, links }`. Files and links are metadata only, never bytes or full text |
+| `PATCH /api/canvases/:id` | Body: any of `title`, `instructions`, `folder_id` (null = Unfiled) |
 | `PATCH /api/canvases/:id/positions` | Save many node positions at once. Body: `{ positions: [{ id, x, y }] }` |
+| `GET /api/folders` | List folders |
+| `POST /api/folders` | Create a folder. Body: `{ name }` |
+| `PATCH /api/folders/:id` | Body: any of `name`, `position` |
+| `DELETE /api/folders/:id` | Delete a folder; its canvases become unfiled |
+| `GET /api/search?q=&canvas_id=` | Search (at least 2 characters, at most 50 results). Without `canvas_id`, every canvas |
+
+**Nodes**
+
+| Method and path | What it does |
+| --- | --- |
 | `POST /api/canvases/:id/nodes` | Create a node. Body: `{ parent_id, prompt, x, y }`. Returns it as `pending`, then answers in the background |
-| `GET /api/nodes/:id` | One node, including the partial reply while it is being written |
+| `GET /api/nodes/:id` | One node, including the partial reply while it is being written and `context_used` once it is done |
 | `GET /api/nodes/:id/stream` | Server-Sent Events for a node being answered: `snapshot`, `delta`, then `done` or `failed` |
+| `GET /api/nodes/:id/context` | What this node sees: every context item, included or left out with the reason |
 | `PATCH /api/nodes/:id` | Save a position. Body: `{ x, y }` |
 | `POST /api/nodes/:id/retry` | Ask the AI again for a node in `error` |
+
+**Bubbles**
+
+| Method and path | What it does |
+| --- | --- |
 | `POST /api/canvases/:id/stickies` | Create a sticky. Body: `{ node_id?, x, y, color?, content? }` |
-| `PATCH /api/stickies/:id` | Update a sticky. Body: any of `content`, `color`, `x`, `y`, `node_id`, `in_context` |
+| `PATCH /api/stickies/:id` | Body: any of `content`, `color`, `x`, `y`, `node_id`, `context_mode` |
 | `DELETE /api/stickies/:id` | Delete a sticky |
+| `POST /api/canvases/:id/files` | Upload one file (multipart: `file`, plus `name`, `x`, `y`, `node_id`). Max 10 MB |
+| `GET /api/files/:id` | File metadata |
+| `GET /api/files/:id/content` | The file's bytes. `?download=1` always downloads |
+| `GET /api/files/:id/text` | The file's extracted text. `?limit=N` for the first N characters |
+| `PATCH /api/files/:id` | Body: any of `x`, `y`, `node_id`, `context_mode`, `name` |
+| `DELETE /api/files/:id` | Delete a file |
+| `POST /api/canvases/:id/links` | Save a link. Body: `{ url, x?, y?, node_id? }`. Returns it as `processing`, then fetches the page |
+| `GET /api/links/:id` | Link metadata |
+| `GET /api/links/:id/text` | The page's readable text |
+| `POST /api/links/:id/refresh` | Fetch the page again |
+| `PATCH /api/links/:id` | Body: any of `x`, `y`, `node_id`, `context_mode` |
+| `DELETE /api/links/:id` | Delete a link |
+
+`context_mode` is `off`, `branch` (needs `node_id`) or `canvas`. For a bubble attached to a node, `x` and `y` are the offset from that node's top-left corner.
 
 ## Roadmap
 
-Planned for v0.3:
+Planned for v0.4:
 
-- File and image uploads
-- Web search
+- Web search tool
 - Model picker and answer style (prose or concise)
-- Dictation
 - Connectors to your own tools (MCP)
-- Importing ChatGPT history
-- Projects that group several canvases
+- Audio and video files
+- OCR for scanned PDFs, beyond what the model reads natively
+- Sharing canvases with other people
 - Canvas export
-- Multi-user accounts
+- Version history of files
 
-Also open: richer Markdown (tables, syntax highlighting), deleting nodes and renaming canvases.
+Also open: richer Markdown (tables, syntax highlighting), deleting nodes and canvases, reordering folders, dictation, importing ChatGPT history.
 
 ## Licence
 

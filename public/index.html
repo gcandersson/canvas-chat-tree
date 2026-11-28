@@ -228,6 +228,7 @@
       text-overflow: ellipsis;
       min-width: 0;
     }
+    .title { display: inline-flex; align-items: center; }
     .title small { font-weight: 400; color: var(--muted); margin-left: 6px; }
     .spacer { flex: 1; min-width: 0; }
     .zoom { color: var(--muted); font-variant-numeric: tabular-nums; min-width: 44px; text-align: right; }
@@ -238,9 +239,81 @@
     .topbar .icon-only { width: 32px; padding: 0; display: inline-flex; align-items: center; justify-content: center; }
     @media (max-width: 1280px) { .brand, .title { display: none; } }
 
+    /* Sidebar and canvas side by side */
+    .main { flex: 1; display: flex; min-height: 0; }
+    .sidebar {
+      flex: none;
+      width: 252px;
+      display: flex;
+      flex-direction: column;
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      min-height: 0;
+    }
+    @media (max-width: 700px) { .sidebar { position: absolute; z-index: 5; top: 48px; bottom: 0; box-shadow: 10px 0 32px var(--shadow-2); } }
+    .side-head { flex: none; display: flex; align-items: center; gap: 6px; padding: 8px 8px 8px 12px; border-bottom: 1px solid var(--border); }
+    .side-head .name { font-weight: 600; color: var(--muted); margin-right: auto; }
+    .side-head button { height: 26px; padding: 0 8px; font-size: 12px; }
+    .side-state { flex: none; display: flex; align-items: center; gap: 6px; padding: 6px 12px; font-size: 12px; color: var(--muted); border-bottom: 1px solid var(--border); }
+    .side-state.bad { color: var(--error); flex-wrap: wrap; }
+    .side-state .msg { flex: 1 1 100%; overflow-wrap: anywhere; }
+    .side-state button { height: 22px; padding: 0 8px; font-size: 12px; }
+    .side-scroll { flex: 1; overflow-y: auto; padding: 6px 6px 16px; }
+    .side-folder { margin-bottom: 4px; border: 1px solid transparent; border-radius: 8px; }
+    .side-folder.over { border-color: var(--accent); background: var(--primary-bg); }
+    .side-row { position: relative; display: flex; align-items: center; gap: 2px; border-radius: 6px; }
+    .side-row:hover, .side-row.on { background: var(--panel-3); }
+    .side-row.on .side-open { font-weight: 600; }
+    .side-row button { border: 0; background: none; height: 28px; }
+    .side-row button:hover:not(:disabled) { background: none; }
+    .side-row .caret { flex: none; width: 22px; padding: 0; color: var(--muted); font-size: 12px; }
+    .side-row .side-open { flex: 1; min-width: 0; padding: 0 4px; text-align: left; overflow: hidden; text-overflow: ellipsis; }
+    .side-row.folder .side-open { font-weight: 600; }
+    .side-row.canvas { margin-left: 22px; cursor: grab; }
+    .side-row .count { flex: none; font-size: 11px; color: var(--muted); padding-right: 2px; }
+    .side-row .more { flex: none; width: 24px; padding: 0; color: var(--muted); opacity: 0; }
+    .side-row:hover .more, .side-row .more:focus-visible, .side-row .more.open { opacity: 1; }
+    .side-empty { margin: 2px 0 4px 26px; font-size: 12px; color: var(--muted); }
+    .side-confirm { padding: 6px 8px; font-size: 12px; color: var(--text-soft); }
+    .side-confirm .row { display: flex; gap: 6px; margin-top: 6px; }
+    .side-confirm button { height: 24px; padding: 0 8px; font-size: 12px; }
+    .name-field {
+      flex: 1;
+      min-width: 0;
+      height: 28px;
+      padding: 0 8px;
+      font: inherit;
+      color: var(--text);
+      background: var(--bg);
+      border: 1px solid var(--accent);
+      border-radius: 6px;
+    }
+    .name-field:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+    .side-new { display: flex; margin: 0 0 6px; }
+    .side-menu {
+      position: absolute;
+      top: 100%;
+      right: 4px;
+      z-index: 6;
+      width: 200px;
+      max-height: 300px;
+      overflow-y: auto;
+      padding: 6px;
+      background: var(--panel);
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      box-shadow: 0 10px 28px var(--shadow-3);
+    }
+    .side-menu button { display: block; width: 100%; height: 28px; padding: 0 8px; border-radius: 6px; text-align: left; overflow: hidden; text-overflow: ellipsis; font-size: 13px; }
+    .side-menu button:hover:not(:disabled) { background: var(--panel-3); }
+    .topbar .title-btn { height: 32px; padding: 0 6px; border: 1px solid transparent; background: none; font-weight: 600; max-width: 280px; overflow: hidden; text-overflow: ellipsis; }
+    .topbar .title-btn:hover:not(:disabled) { border-color: var(--border); background: var(--panel-2); }
+    .topbar .name-field { flex: none; width: 240px; height: 32px; font-weight: 600; }
+
     /* Viewport and world */
     .viewport {
       flex: 1;
+      min-width: 0;
       position: relative;
       overflow: hidden;
       cursor: grab;
@@ -2022,7 +2095,7 @@
         lead = html`
           <p class="see-note">${used.length === 0
             ? 'This reply was written without any attached material.'
-            : html`This reply used: ${used.map((u, i) => html`${i > 0 ? ', ' : ''}<b>${u.name}</b>`)}.`}</p>
+            : html`This reply used: ${used.map((u, i) => html`${i > 0 ? ' · ' : ''}<b>${u.name}</b>`)}`}</p>
           <p class="see-note">A new prompt from this node gets:</p>`;
       } else if (node.status === 'done') {
         lead = html`<p class="see-note">A new prompt from this node gets:</p>`;
@@ -2061,7 +2134,7 @@
             What this node sees
             ${data && data.items.length > 0 && html`<small>${data.items.filter((i) => i.included).length} of ${data.items.length} included · ${n(data.used.chars)} of ${n(data.limits.chars)} characters · ${data.used.pdfs}/${data.limits.pdfs} PDFs · ${data.used.images}/${data.limits.images} images</small>`}
           </div>
-          ${data && data.items.length === 0 ? html`${node.status === 'done' && used && used.length > 0 && html`<p class="see-note">This reply used: ${used.map((u, i) => html`${i > 0 ? ', ' : ''}<b>${u.name}</b>`)}.</p>`}${body}` : body}
+          ${data && data.items.length === 0 ? html`${node.status === 'done' && used && used.length > 0 && html`<p class="see-note">This reply used: ${used.map((u, i) => html`${i > 0 ? ' · ' : ''}<b>${u.name}</b>`)}</p>`}${body}` : body}
         </div>`;
     }
 
@@ -2351,6 +2424,193 @@
             </div>
           </div>
         </div>`;
+    }
+
+    // A one-line name being typed: Enter or leaving the field saves, Esc cancels.
+    function NameField({ initial, placeholder, label, onSave, onCancel }) {
+      const ref = useRef(null);
+      const done = useRef(false);
+      useEffect(() => { ref.current.focus(); ref.current.select(); }, []);
+      const finish = (save) => {
+        if (done.current) return;
+        done.current = true;
+        const value = ref.current.value.trim();
+        if (save && value && value !== (initial || '')) onSave(value);
+        else onCancel();
+      };
+      return html`
+        <input
+          ref=${ref}
+          class="name-field"
+          type="text"
+          maxlength="200"
+          aria-label=${label}
+          placeholder=${placeholder || ''}
+          defaultValue=${initial || ''}
+          onKeyDown=${(e) => {
+            if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); finish(true); }
+            else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(false); }
+          }}
+          onBlur=${() => finish(true)}
+        />`;
+    }
+
+    // Which folders are folded shut in the sidebar: this browser only.
+    const SIDEBAR_KEY = 'canvas-chat-tree:sidebar';
+    const SIDE_CLOSED_KEY = 'canvas-chat-tree:sidebar-closed-folders';
+    function loadClosedFolders() {
+      try {
+        const ids = JSON.parse(localStorage.getItem(SIDE_CLOSED_KEY) || '[]');
+        return new Set(Array.isArray(ids) ? ids : []);
+      } catch {
+        return new Set();
+      }
+    }
+
+    // The left sidebar: folders with their canvases, then "Unfiled". Canvases
+    // move between folders by dragging or from their menu. Every change shows
+    // that it is being saved, and a failure stays on screen with Retry.
+    function Sidebar({ folders, canvases, canvasId, onOpen, onNewCanvas, onCreateFolder, onRenameFolder, onRemoveFolder, onMoveCanvas, onRenameCanvas, onClose }) {
+      const [closed, setClosed] = useState(loadClosedFolders);
+      const [editing, setEditing] = useState(null);   // { kind: 'new-folder' | 'folder' | 'canvas', id }
+      const [menu, setMenu] = useState(null);         // { kind: 'folder' | 'canvas', id }
+      const [confirm, setConfirm] = useState(null);   // folder id waiting for "Delete folder?"
+      const [op, setOp] = useState(null);             // { busy, label } or { error, retry }
+      const [over, setOver] = useState(null);         // folder key a canvas is being dragged over
+
+      const toggleFolder = (key) => {
+        setClosed((prev) => {
+          const next = new Set(prev);
+          if (next.has(key)) next.delete(key); else next.add(key);
+          try { localStorage.setItem(SIDE_CLOSED_KEY, JSON.stringify([...next])); } catch { /* not remembered */ }
+          return next;
+        });
+      };
+
+      const run = async (label, fn) => {
+        setOp({ busy: true, label });
+        try {
+          await fn();
+          setOp(null);
+        } catch (err) {
+          setOp({ error: `${label} failed: ${err.message}`, retry: () => run(label, fn) });
+        }
+      };
+
+      // One menu open at a time; a press anywhere else closes it.
+      useEffect(() => {
+        if (!menu) return undefined;
+        const onDown = (e) => { if (!e.target.closest || !e.target.closest('.side-menu, .more')) setMenu(null); };
+        window.addEventListener('pointerdown', onDown, true);
+        return () => window.removeEventListener('pointerdown', onDown, true);
+      }, [menu]);
+
+      const isMenu = (kind, id) => menu && menu.kind === kind && menu.id === id;
+      const isEditing = (kind, id) => editing && editing.kind === kind && editing.id === id;
+      const carriesCanvas = (e) => !!e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('application/x-canvas');
+      const folderName = (id) => (id ? (folders.find((f) => f.id === id) || { name: 'folder' }).name : 'Unfiled');
+      const move = (canvas, folderId) => {
+        if ((canvas.folder_id || null) === folderId) return;
+        run(`Moving “${canvas.title}” to ${folderName(folderId)}`, () => onMoveCanvas(canvas.id, folderId));
+      };
+
+      const canvasRow = (c) => html`
+        <div
+          key=${c.id}
+          class=${'side-row canvas' + (c.id === canvasId ? ' on' : '')}
+          draggable=${!isEditing('canvas', c.id)}
+          onDragStart=${(e) => { e.dataTransfer.setData('application/x-canvas', c.id); e.dataTransfer.effectAllowed = 'move'; setMenu(null); }}
+          onDragEnd=${() => setOver(null)}
+        >
+          ${isEditing('canvas', c.id)
+            ? html`<${NameField} initial=${c.title} label="Canvas name" onCancel=${() => setEditing(null)} onSave=${(title) => { setEditing(null); run(`Renaming “${c.title}”`, () => onRenameCanvas(c.id, title)); }} />`
+            : html`
+                <button class="side-open" onClick=${() => onOpen(c.id)} title=${`${c.title} · ${c.node_count} ${c.node_count === 1 ? 'node' : 'nodes'}${c.file_bytes > 0 ? ` · ${formatBytes(c.file_bytes)} of files` : ''}`}>${c.title}</button>
+                <button class=${'more' + (isMenu('canvas', c.id) ? ' open' : '')} aria-label=${`Menu for canvas ${c.title}`} aria-haspopup="menu" onClick=${() => setMenu(isMenu('canvas', c.id) ? null : { kind: 'canvas', id: c.id })}>⋯</button>`}
+          ${isMenu('canvas', c.id) && html`
+            <div class="side-menu" role="menu">
+              <button role="menuitem" onClick=${() => { setMenu(null); setEditing({ kind: 'canvas', id: c.id }); }}>Rename</button>
+              <div class="menu-sep"></div>
+              <div class="menu-label">Move to folder</div>
+              ${folders.filter((f) => f.id !== c.folder_id).map((f) => html`
+                <button key=${f.id} role="menuitem" onClick=${() => { setMenu(null); move(c, f.id); }}>${f.name}</button>`)}
+              ${c.folder_id && html`<button role="menuitem" onClick=${() => { setMenu(null); move(c, null); }}>Unfiled</button>`}
+              ${folders.length === 0 && html`<div class="side-empty">No folders yet. Use “+ Folder”.</div>`}
+            </div>`}
+        </div>`;
+
+      const section = (folder) => {
+        const key = folder ? folder.id : 'unfiled';
+        const items = canvases.filter((c) => (c.folder_id || null) === (folder ? folder.id : null));
+        const open = !closed.has(key);
+        return html`
+          <div
+            key=${key}
+            class=${'side-folder' + (over === key ? ' over' : '')}
+            data-folder=${key}
+            onDragOver=${(e) => { if (!carriesCanvas(e)) return; e.preventDefault(); e.dataTransfer.dropEffect = 'move'; if (over !== key) setOver(key); }}
+            onDragLeave=${(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setOver((cur) => (cur === key ? null : cur)); }}
+            onDrop=${(e) => {
+              if (!carriesCanvas(e)) return;
+              e.preventDefault();
+              setOver(null);
+              const canvas = canvases.find((c) => c.id === e.dataTransfer.getData('application/x-canvas'));
+              if (canvas) move(canvas, folder ? folder.id : null);
+            }}
+          >
+            ${folder && confirm === folder.id
+              ? html`
+                  <div class="side-confirm">
+                    Delete the folder “${folder.name}”? ${items.length === 0 ? 'It is empty.' : `Its ${items.length} ${items.length === 1 ? 'canvas moves' : 'canvases move'} to Unfiled. No canvas is deleted.`}
+                    <div class="row">
+                      <button class="primary" onClick=${() => { setConfirm(null); run(`Deleting the folder “${folder.name}”`, () => onRemoveFolder(folder.id)); }}>Delete folder</button>
+                      <button onClick=${() => setConfirm(null)}>Cancel</button>
+                    </div>
+                  </div>`
+              : html`
+                  <div class="side-row folder">
+                    <button class="caret" aria-label=${open ? 'Close folder' : 'Open folder'} aria-expanded=${open} onClick=${() => toggleFolder(key)}>${open ? '▾' : '▸'}</button>
+                    ${folder && isEditing('folder', folder.id)
+                      ? html`<${NameField} initial=${folder.name} label="Folder name" onCancel=${() => setEditing(null)} onSave=${(name) => { setEditing(null); run(`Renaming the folder “${folder.name}”`, () => onRenameFolder(folder.id, name)); }} />`
+                      : html`
+                          <button class="side-open" onClick=${() => toggleFolder(key)} title=${folder ? folder.name : 'Canvases that are in no folder'}>${folder ? folder.name : 'Unfiled'}</button>
+                          <span class="count">${items.length}</span>
+                          ${folder && html`<button class=${'more' + (isMenu('folder', folder.id) ? ' open' : '')} aria-label=${`Menu for folder ${folder.name}`} aria-haspopup="menu" onClick=${() => setMenu(isMenu('folder', folder.id) ? null : { kind: 'folder', id: folder.id })}>⋯</button>`}`}
+                    ${folder && isMenu('folder', folder.id) && html`
+                      <div class="side-menu" role="menu">
+                        <button role="menuitem" onClick=${() => { setMenu(null); onNewCanvas(folder.id); }}>New canvas here</button>
+                        <button role="menuitem" onClick=${() => { setMenu(null); setEditing({ kind: 'folder', id: folder.id }); }}>Rename</button>
+                        <button role="menuitem" onClick=${() => { setMenu(null); setConfirm(folder.id); }}>Delete folder…</button>
+                      </div>`}
+                  </div>`}
+            ${open && items.map(canvasRow)}
+            ${open && items.length === 0 && html`<div class="side-empty">${folder ? 'Empty. Drag a canvas here.' : 'Nothing unfiled.'}</div>`}
+          </div>`;
+      };
+
+      return html`
+        <aside class="sidebar" aria-label="Folders and canvases">
+          <div class="side-head">
+            <span class="name">Canvases</span>
+            <button onClick=${() => setEditing({ kind: 'new-folder' })} title="Create a folder">+ Folder</button>
+            <button onClick=${onClose} aria-label="Hide the sidebar" title="Hide the sidebar">«</button>
+          </div>
+          ${op && op.busy && html`<div class="side-state"><${Spinner} label=${op.label + '…'} /></div>`}
+          ${op && op.error && html`
+            <div class="side-state bad" role="alert">
+              <span class="msg">${op.error}</span>
+              <button class="primary" onClick=${op.retry}>Retry</button>
+              <button onClick=${() => setOp(null)}>Dismiss</button>
+            </div>`}
+          <div class="side-scroll scroll">
+            ${editing && editing.kind === 'new-folder' && html`
+              <div class="side-new">
+                <${NameField} placeholder="Folder name" label="New folder name" onCancel=${() => setEditing(null)} onSave=${(name) => { setEditing(null); run(`Creating the folder “${name}”`, () => onCreateFolder(name)); }} />
+              </div>`}
+            ${folders.map((f) => section(f))}
+            ${section(null)}
+          </div>
+        </aside>`;
     }
 
     function Composer({ composer, label, centred, canCancel, onChange, onSend, onCancel }) {
@@ -2699,6 +2959,15 @@
       const [streamTick, setStreamTick] = useState(0);  // bumped when a node drops from streaming to polling
       const [fileReaderId, setFileReaderId] = useState(null);     // file shown in the reader panel
       const [uploads, setUploads] = useState([]);                 // files on their way to the server
+      const [folders, setFolders] = useState([]);
+      const [sidebarOpen, setSidebarOpen] = useState(() => {
+        try {
+          const saved = localStorage.getItem(SIDEBAR_KEY);
+          if (saved === 'open' || saved === 'closed') return saved === 'open';
+        } catch { /* fall through to the default */ }
+        return window.innerWidth >= 1100;
+      });
+      const [titleEdit, setTitleEdit] = useState({ editing: false, busy: false, error: null, title: null });
       const [searchOpen, setSearchOpen] = useState(false);
       const [jump, setJump] = useState(null);                     // { canvasId, type, id } a search result waiting to be shown
       const [found, setFound] = useState(null);                   // { id, n } the item to highlight for a moment
@@ -2759,7 +3028,8 @@
       const loadList = useCallback(async () => {
         setList((l) => ({ ...l, status: 'loading', error: null }));
         try {
-          const items = await api('/api/canvases');
+          const [items, folderRows] = await Promise.all([api('/api/canvases'), api('/api/folders')]);
+          setFolders(folderRows);
           setList({ status: 'ready', items, error: null });
           // Keep the canvas from the URL if it exists; otherwise open the newest.
           setCanvasId((current) => (current && items.some((c) => c.id === current) ? current : (items[0] ? items[0].id : null)));
@@ -2783,6 +3053,7 @@
         if (flushStickiesRef.current) flushStickiesRef.current();
         setReaderId(null);
         setFileReaderId(null);
+        setTitleEdit({ editing: false, busy: false, error: null, title: null });
         setMenuFor(null);
         setLinking(null);
         setAttachPick(null);
@@ -3045,21 +3316,66 @@
 
       // -- New canvas --------------------------------------------------------
 
-      const createCanvas = async (title) => {
-        setCreating({ busy: true, error: null, title });
+      const createCanvas = async (title, folderId = null) => {
+        setCreating({ busy: true, error: null, title, folderId });
         try {
-          const canvas = await api('/api/canvases', { method: 'POST', body: JSON.stringify({ title }) });
+          const canvas = await api('/api/canvases', { method: 'POST', body: JSON.stringify({ title, folder_id: folderId }) });
           setList((l) => ({ ...l, items: [{ ...canvas, node_count: 0 }, ...l.items] }));
           setCanvasId(canvas.id);
           setCreating({ busy: false, error: null, title: null });
         } catch (err) {
-          setCreating({ busy: false, error: err.message, title });
+          setCreating({ busy: false, error: err.message, title, folderId });
         }
       };
-      const onNewCanvas = () => {
+      const onNewCanvas = (folderId = null) => {
         const title = window.prompt('Name for the new canvas', 'Untitled canvas');
         if (title === null) return;
-        createCanvas(title.trim() || 'Untitled canvas');
+        createCanvas(title.trim() || 'Untitled canvas', typeof folderId === 'string' ? folderId : null);
+      };
+
+      // -- Folders and canvas names -------------------------------------------
+      // Each of these saves first and updates the screen when the server has
+      // answered; the sidebar (or the title) shows the wait and any failure.
+
+      const toggleSidebar = () => {
+        setSidebarOpen((open) => {
+          try { localStorage.setItem(SIDEBAR_KEY, open ? 'closed' : 'open'); } catch { /* not remembered */ }
+          return !open;
+        });
+      };
+      const createFolder = async (name) => {
+        const folder = await api('/api/folders', { method: 'POST', body: JSON.stringify({ name }) });
+        setFolders((prev) => [...prev, folder]);
+      };
+      const renameFolder = async (id, name) => {
+        const folder = await api('/api/folders/' + id, { method: 'PATCH', body: JSON.stringify({ name }) });
+        setFolders((prev) => prev.map((f) => (f.id === id ? folder : f)));
+      };
+      // The server moves the folder's canvases to Unfiled; the list here follows.
+      const removeFolder = async (id) => {
+        await api('/api/folders/' + id, { method: 'DELETE' });
+        setFolders((prev) => prev.filter((f) => f.id !== id));
+        setList((l) => ({ ...l, items: l.items.map((c) => (c.folder_id === id ? { ...c, folder_id: null } : c)) }));
+      };
+      const moveCanvas = async (id, folderId) => {
+        await api('/api/canvases/' + id, { method: 'PATCH', body: JSON.stringify({ folder_id: folderId }) });
+        setList((l) => ({ ...l, items: l.items.map((c) => (c.id === id ? { ...c, folder_id: folderId } : c)) }));
+      };
+      const renameCanvas = async (id, title) => {
+        const fresh = await api('/api/canvases/' + id, { method: 'PATCH', body: JSON.stringify({ title }) });
+        setList((l) => ({ ...l, items: l.items.map((c) => (c.id === id ? { ...c, title: fresh.title } : c)) }));
+        setDoc((d) => (d.canvas && d.canvas.id === id ? { ...d, canvas: { ...d.canvas, title: fresh.title } } : d));
+      };
+      // Renaming from the title in the top bar.
+      const saveTitle = async (title) => {
+        const id = doc.canvas.id;
+        setTitleEdit({ editing: false, busy: true, error: null, title });
+        try {
+          await renameCanvas(id, title);
+          setTitleEdit({ editing: false, busy: false, error: null, title: null });
+        } catch (err) {
+          setTitleEdit({ editing: false, busy: false, error: err.message, title });
+        }
       };
 
       // -- Composer: Continue, Branch, New conversation ----------------------
@@ -4391,7 +4707,7 @@
       } else if (list.status === 'error') {
         overlay = html`<div class="notice bad"><strong>Could not load your canvases</strong>${list.error}<br /><button onClick=${loadList}>Retry</button></div>`;
       } else if (!canvasId) {
-        overlay = html`<div class="notice"><strong>No canvases yet</strong>Create one to get started.<br /><button onClick=${onNewCanvas} disabled=${creating.busy}>New canvas</button></div>`;
+        overlay = html`<div class="notice"><strong>No canvases yet</strong>Create one to get started.<br /><button onClick=${() => onNewCanvas(null)} disabled=${creating.busy}>New canvas</button></div>`;
       } else if (doc.status === 'loading') {
         overlay = html`<div class="notice"><div class="row"><${Spinner} label="Loading canvas…" /></div></div>`;
       } else if (doc.status === 'error') {
@@ -4400,6 +4716,17 @@
 
       return html`
         <div class="topbar">
+          <button
+            class=${'icon-only' + (sidebarOpen ? ' on' : '')}
+            onClick=${toggleSidebar}
+            title=${sidebarOpen ? 'Hide folders and canvases' : 'Show folders and canvases'}
+            aria-label=${sidebarOpen ? 'Hide the sidebar' : 'Show the sidebar'}
+            aria-pressed=${sidebarOpen}
+          >
+            <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round">
+              <rect x="2" y="3" width="12" height="10" rx="1.5" /><path d="M6 3v10" />
+            </svg>
+          </button>
           <span class="brand">canvas-chat-tree</span>
           <select
             aria-label="Switch canvas"
@@ -4410,7 +4737,7 @@
             ${list.items.length === 0 && html`<option value="">No canvases</option>`}
             ${list.items.map((c) => html`<option key=${c.id} value=${c.id}>${c.title}${c.file_bytes > 0 ? ` · ${formatBytes(c.file_bytes)}` : ''}</option>`)}
           </select>
-          <button onClick=${onNewCanvas} disabled=${creating.busy || list.status !== 'ready'}>New canvas</button>
+          <button onClick=${() => onNewCanvas(null)} disabled=${creating.busy || list.status !== 'ready'}>New canvas</button>
           <button onClick=${onNewConversation} disabled=${!ready || isEmpty || (composer && composer.busy)}>New conversation</button>
           <button onClick=${() => addSticky(null)} disabled=${!ready || stickyAdd.busy} title="Add a free sticky note at the centre of the screen">+ Sticky</button>
           <button onClick=${() => fileInputRef.current.click()} disabled=${!ready} title=${`Add files to this canvas: ${ACCEPTED_LABEL}, up to 10 MB each. You can also drag files onto the canvas or onto a card.`}>+ File</button>
@@ -4440,12 +4767,21 @@
           ${creating.error && html`
             <span class="inline-status bad">
               <span class="clip" title=${creating.error}>Could not create the canvas: ${creating.error}</span>
-              <button onClick=${() => createCanvas(creating.title)}>Retry</button>
+              <button onClick=${() => createCanvas(creating.title, creating.folderId)}>Retry</button>
             </span>`}
           ${ready && html`
             <span class="title">
-              ${doc.canvas.title}
+              ${titleEdit.editing
+                ? html`<${NameField} initial=${doc.canvas.title} label="Canvas name" onSave=${saveTitle} onCancel=${() => setTitleEdit({ editing: false, busy: false, error: null, title: null })} />`
+                : html`<button class="title-btn" disabled=${titleEdit.busy} onClick=${() => setTitleEdit({ editing: true, busy: false, error: null, title: null })} title="Click to rename this canvas (Enter to save, Esc to cancel)">${doc.canvas.title}</button>`}
               <small>${doc.nodes.length} ${doc.nodes.length === 1 ? 'node' : 'nodes'}${doc.files.length > 0 ? ` · ${doc.files.length} ${doc.files.length === 1 ? 'file' : 'files'}, ${formatBytes(storedBytes)}` : ''}</small>
+            </span>`}
+          ${titleEdit.busy && html`<${Spinner} label="Renaming…" />`}
+          ${titleEdit.error && html`
+            <span class="inline-status bad">
+              <span class="clip" title=${titleEdit.error}>Could not rename the canvas: ${titleEdit.error}</span>
+              <button onClick=${() => saveTitle(titleEdit.title)}>Retry</button>
+              <button onClick=${() => setTitleEdit({ editing: false, busy: false, error: null, title: null })}>Dismiss</button>
             </span>`}
           ${ready && storedBytes > STORAGE_WARN_BYTES && html`
             <span class="inline-status bad" role="alert" title="Files are stored in the database. Delete files you no longer need to keep it small.">
@@ -4474,6 +4810,21 @@
           <button onClick=${fit} disabled=${!ready || (doc.nodes.length === 0 && doc.stickies.length === 0 && doc.files.length === 0 && doc.links.length === 0)}>Fit to screen</button>
         </div>
 
+        <div class="main">
+        ${sidebarOpen && list.status === 'ready' && html`
+          <${Sidebar}
+            folders=${folders}
+            canvases=${list.items}
+            canvasId=${canvasId}
+            onOpen=${setCanvasId}
+            onNewCanvas=${onNewCanvas}
+            onCreateFolder=${createFolder}
+            onRenameFolder=${renameFolder}
+            onRemoveFolder=${removeFolder}
+            onMoveCanvas=${moveCanvas}
+            onRenameCanvas=${renameCanvas}
+            onClose=${toggleSidebar}
+          />`}
         <div
           class=${'viewport' + (panning ? ' panning' : '') + (readerNode || contextOpen || readerFile || readerLink ? ' reader-open' : '') + (dropping ? ' dropping' : '')}
           ref=${viewportRef}
@@ -4654,6 +5005,7 @@
               onBranch=${fromReader('branch')}
               onRetry=${onRetry}
             />`}
+        </div>
         </div>`;
     }
 
