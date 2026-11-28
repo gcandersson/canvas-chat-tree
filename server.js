@@ -178,6 +178,10 @@ const SCHEMA_SQL = `
   -- Page count of a PDF: null = not counted yet, 0 = could not be counted,
   -- -1 = password-protected.
   ALTER TABLE files ADD COLUMN IF NOT EXISTS pages int NULL;
+  -- When a PDF's text was really looked for: set after an extraction that
+  -- worked, or that found the PDF itself has no readable text. Null means it
+  -- still has to be done (or failed for a reason that was not the PDF's fault).
+  ALTER TABLE files ADD COLUMN IF NOT EXISTS text_checked_at timestamptz NULL;
 
   -- Web pages saved on the canvas, shown as link bubbles. text_content is the
   -- page's readable text. Position and context work as for files.
@@ -314,9 +318,14 @@ function describeAiError(err) {
 // Items attached to a sibling branch are never loaded, because only node ids
 // on the path are asked for.
 
-// The text of a PDF, for search. Pages are joined with a blank line. Returns
-// '' when there is no text to get (a scan, a password-protected or damaged
-// file); never throws. The AI still gets the PDF itself, not this text.
+// The text of a PDF, for search. Pages are joined with a blank line. The AI
+// still gets the PDF itself, not this text. Never throws. The outcome is one of:
+//   'text'     text was found
+//   'no_text'  the PDF itself has none to give: a scan, or a damaged or
+//              password-protected file (these error names come from the parser)
+//   'failed'   anything else: the library could not load or broke. That says
+//              nothing about the PDF, so it must be tried again later.
+const PDF_OWN_ERRORS = new Set(['InvalidPDFException', 'PasswordException', 'FormatError']);
 let unpdf = null; // ES module, loaded on first use
 async function extractPdfText(buffer) {
   try {
@@ -326,38 +335,60 @@ async function extractPdfText(buffer) {
     try {
       const { text } = await unpdf.extractText(pdf, { mergePages: false });
       const pages = Array.isArray(text) ? text : [text];
-      return pages.join('\n\n').replace(/\u0000/g, '').trim().slice(0, PDF_MAX_TEXT_CHARS);
+      const joined = pages.join('\n\n').replace(/\u0000/g, '').trim().slice(0, PDF_MAX_TEXT_CHARS);
+      return joined ? { outcome: 'text', text: joined } : { outcome: 'no_text', text: '', reason: 'it has no text layer (probably a scan)' };
     } finally {
       if (typeof pdf.destroy === 'function') await pdf.destroy().catch(() => {});
     }
   } catch (err) {
-    console.warn(`[files] no text could be read from a PDF: ${err.message}`);
-    return '';
+    if (err && PDF_OWN_ERRORS.has(err.name)) {
+      return { outcome: 'no_text', text: '', reason: err.name === 'PasswordException' ? 'it is password-protected' : `it is damaged (${err.message})` };
+    }
+    return { outcome: 'failed', text: null, reason: (err && err.message) || String(err) };
   }
 }
 
-// PDFs uploaded before their text was extracted have text_content NULL.
-// Extract it once, in the background, one file at a time. A PDF with no text
-// gets '', so it is never tried again; a restart simply continues with
-// whatever is still NULL.
+// Every PDF whose text has not really been looked for yet (text_checked_at is
+// null) is done once, in the background, one file at a time: PDFs uploaded
+// before extraction existed, and any that an earlier run could not do. A PDF
+// is only marked as checked when extraction worked or the PDF itself has no
+// readable text. If the library fails, the file is left for the next start.
 async function backfillPdfText() {
-  let done = 0;
+  const counts = { text: 0, no_text: 0, failed: 0 };
+  const skipped = []; // failed in this run; not asked for again until the next start
+  let failuresInARow = 0;
   try {
     for (;;) {
       const { rows } = await pool.query(
         `SELECT id, name, data FROM files
-          WHERE mime = 'application/pdf' AND text_content IS NULL
-          ORDER BY created_at ASC LIMIT 1`
+          WHERE mime = 'application/pdf' AND text_checked_at IS NULL AND id <> ALL($1::uuid[])
+          ORDER BY created_at ASC LIMIT 1`,
+        [skipped]
       );
       if (rows.length === 0) break;
-      const text = await extractPdfText(rows[0].data);
+      const file = rows[0];
+      const result = await extractPdfText(file.data);
+      counts[result.outcome] += 1;
+      if (result.outcome === 'failed') {
+        console.error(`[files] PDF text extraction failed for "${file.name}" (not the PDF's fault, it will be retried on the next start): ${result.reason}`);
+        skipped.push(file.id);
+        failuresInARow += 1;
+        if (failuresInARow >= 3) {
+          console.error('[files] PDF text backfill stopped: extraction is failing for every file. The rest will be retried on the next start.');
+          break;
+        }
+        continue;
+      }
+      failuresInARow = 0;
+      if (result.outcome === 'no_text') console.warn(`[files] no readable text in the PDF "${file.name}": ${result.reason}.`);
       // updated_at is left alone: nothing the user did has changed.
-      await pool.query('UPDATE files SET text_content = $2 WHERE id = $1 AND text_content IS NULL', [rows[0].id, text]);
-      done += 1;
+      await pool.query('UPDATE files SET text_content = $2, text_checked_at = now() WHERE id = $1', [file.id, result.text]);
     }
-    if (done > 0) console.log(`[files] extracted the text of ${done} PDF(s) uploaded earlier.`);
   } catch (err) {
-    console.error(`[files] PDF text backfill stopped after ${done} file(s): ${err.message}. It continues on the next start.`);
+    console.error(`[files] PDF text backfill stopped by a database error: ${err.message}. It continues on the next start.`);
+  }
+  if (counts.text + counts.no_text + counts.failed > 0) {
+    console.log(`[files] PDF text backfill: ${counts.text} extracted, ${counts.no_text} with no readable text, ${counts.failed} failed${counts.failed > 0 ? ' (will be retried on the next start)' : ''}.`);
   }
 }
 
@@ -1254,14 +1285,25 @@ app.post('/api/canvases/:id/files', receiveUpload, async (req, res) => {
   }
 
   const pages = type.kind === 'pdf' ? await countPdfPages(data) : null;
-  // PDF text is kept for search only ('' when the PDF has none).
-  if (type.kind === 'pdf') text = await extractPdfText(data);
+  // PDF text is kept for search only ('' when the PDF has none). If the
+  // extraction itself fails, the upload still succeeds and the text is left
+  // to be done on the next start.
+  let textChecked = false;
+  if (type.kind === 'pdf') {
+    const result = await extractPdfText(data);
+    if (result.outcome === 'failed') {
+      console.error(`[files] PDF text extraction failed for "${name}" (it will be retried on the next start): ${result.reason}`);
+    } else {
+      text = result.text;
+      textChecked = true;
+    }
+  }
 
   const { rows } = await pool.query(
-    `INSERT INTO files (canvas_id, name, mime, size, data, text_content, status, error, x, y, node_id, pages)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+    `INSERT INTO files (canvas_id, name, mime, size, data, text_content, status, error, x, y, node_id, pages, text_checked_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, CASE WHEN $13 THEN now() ELSE NULL END)
      RETURNING ${FILE_COLUMNS}`,
-    [canvasId, name, type.mime, data.length, data, text, status, error, x, y, nodeId, pages]
+    [canvasId, name, type.mime, data.length, data, text, status, error, x, y, nodeId, pages, textChecked]
   );
   res.status(201).json(rows[0]);
 });
@@ -1815,7 +1857,7 @@ app.use((err, req, res, next) => {
 // ---------------------------------------------------------------------------
 
 app.listen(PORT, () => {
-  console.log(`[server] canvas-chat-tree listening on port ${PORT}`);
+  console.log(`[server] canvas-chat-tree listening on port ${PORT} (Node ${process.version})`);
   console.log(`[server] basic auth: ${APP_PASSWORD ? 'on' : 'OFF (APP_PASSWORD not set)'}; model: ${ASK_MODEL}`);
   if (!process.env.ANTHROPIC_API_KEY) {
     console.warn('[server] ANTHROPIC_API_KEY is not set; nodes will fail with an error until it is.');

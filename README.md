@@ -53,7 +53,7 @@ There is no public demo. The author's own instance is password-protected, becaus
 
 ## Tech stack
 
-- Node.js (20 or newer) + Express
+- Node.js (22 or newer) + Express
 - Postgres, via the `pg` driver
 - Anthropic API, via `@anthropic-ai/sdk`, streamed to the page over Server-Sent Events
 - Frontend: a single HTML file ([public/index.html](public/index.html)) using Preact + htm and micromark from esm.sh, with no build step
@@ -73,7 +73,7 @@ Items 1 to 3 are sent as system blocks marked for prompt caching.
 
 ## Run locally
 
-You need Node.js 20 or newer, a Postgres database and an Anthropic API key.
+You need Node.js 22 or newer, a Postgres database and an Anthropic API key.
 
 ```bash
 npm install
