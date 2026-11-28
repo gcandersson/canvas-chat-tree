@@ -2271,7 +2271,8 @@
         const timer = setTimeout(() => {
           const scope = !everywhere && canvasId ? `&canvas_id=${canvasId}` : '';
           api(`/api/search?q=${encodeURIComponent(term)}${scope}`).then(
-            (data) => { if (current) { setState({ status: 'ready', results: data.results, error: null, more: data.more, forQ: term }); setActive(0); } },
+            // data.q is the term as the server searched it (runs of spaces collapsed), so the marks line up.
+            (data) => { if (current) { setState({ status: 'ready', results: data.results, error: null, more: data.more, forQ: data.q || term }); setActive(0); } },
             (err) => { if (current) setState({ status: 'error', results: [], error: err.message, more: false, forQ: term }); });
         }, 250);
         return () => { current = false; clearTimeout(timer); };

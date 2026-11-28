@@ -45,6 +45,7 @@ const CONTEXT_MAX_BINARY_BYTES = 20 * 1024 * 1024; // PDFs and images together, 
 const STICKY_COLORS = ['yellow', 'green', 'blue', 'pink', 'purple'];
 const MAX_FILE_BYTES = 10 * 1024 * 1024; // hard limit per uploaded file
 const MAX_FILE_NAME_CHARS = 200;
+const PDF_MAX_TEXT_CHARS = 2000000;      // most characters of text kept from one PDF
 const MAX_FILE_TEXT_RESPONSE = 200000;   // most characters of extracted text sent to the page at once
 const CONTEXT_MODES = ['off', 'branch', 'canvas'];
 // Accepted uploads, by file extension. The stored MIME type always comes from
@@ -140,7 +141,8 @@ const SCHEMA_SQL = `
   -- Uploaded files, shown as file bubbles. The bytes live in data. Position
   -- works like stickies: node_id null = canvas coordinates, node_id set =
   -- offset from that node's top-left corner. text_content holds the text of
-  -- txt, md, csv and docx files; it is null for PDFs and images.
+  -- txt, md, csv and docx files and, for search, of PDFs ('' when a PDF has
+  -- none); it is null for images.
   CREATE TABLE IF NOT EXISTS files (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     canvas_id uuid NOT NULL REFERENCES canvases(id) ON DELETE CASCADE,
@@ -236,6 +238,7 @@ async function ensureSchema(attempt = 1) {
 
     schemaReady = true;
     console.log('[db] schema ready (canvases, nodes, stickies, files, links).');
+    backfillPdfText();
   } catch (err) {
     const delayMs = Math.min(30000, 1000 * 2 ** Math.min(attempt, 5));
     console.error(`[db] schema creation failed (attempt ${attempt}): ${err.message}. Retrying in ${delayMs / 1000}s.`);
@@ -310,6 +313,53 @@ function describeAiError(err) {
 // node on the path carries the items attached to it with branch context.
 // Items attached to a sibling branch are never loaded, because only node ids
 // on the path are asked for.
+
+// The text of a PDF, for search. Pages are joined with a blank line. Returns
+// '' when there is no text to get (a scan, a password-protected or damaged
+// file); never throws. The AI still gets the PDF itself, not this text.
+let unpdf = null; // ES module, loaded on first use
+async function extractPdfText(buffer) {
+  try {
+    if (!unpdf) unpdf = await import('unpdf');
+    // A copy, because the parser may take over the memory it is given.
+    const pdf = await unpdf.getDocumentProxy(new Uint8Array(buffer));
+    try {
+      const { text } = await unpdf.extractText(pdf, { mergePages: false });
+      const pages = Array.isArray(text) ? text : [text];
+      return pages.join('\n\n').replace(/\u0000/g, '').trim().slice(0, PDF_MAX_TEXT_CHARS);
+    } finally {
+      if (typeof pdf.destroy === 'function') await pdf.destroy().catch(() => {});
+    }
+  } catch (err) {
+    console.warn(`[files] no text could be read from a PDF: ${err.message}`);
+    return '';
+  }
+}
+
+// PDFs uploaded before their text was extracted have text_content NULL.
+// Extract it once, in the background, one file at a time. A PDF with no text
+// gets '', so it is never tried again; a restart simply continues with
+// whatever is still NULL.
+async function backfillPdfText() {
+  let done = 0;
+  try {
+    for (;;) {
+      const { rows } = await pool.query(
+        `SELECT id, name, data FROM files
+          WHERE mime = 'application/pdf' AND text_content IS NULL
+          ORDER BY created_at ASC LIMIT 1`
+      );
+      if (rows.length === 0) break;
+      const text = await extractPdfText(rows[0].data);
+      // updated_at is left alone: nothing the user did has changed.
+      await pool.query('UPDATE files SET text_content = $2 WHERE id = $1 AND text_content IS NULL', [rows[0].id, text]);
+      done += 1;
+    }
+    if (done > 0) console.log(`[files] extracted the text of ${done} PDF(s) uploaded earlier.`);
+  } catch (err) {
+    console.error(`[files] PDF text backfill stopped after ${done} file(s): ${err.message}. It continues on the next start.`);
+  }
+}
 
 // Count a PDF's pages. 0 = could not be counted, -1 = password-protected.
 async function countPdfPages(buffer) {
@@ -1204,6 +1254,8 @@ app.post('/api/canvases/:id/files', receiveUpload, async (req, res) => {
   }
 
   const pages = type.kind === 'pdf' ? await countPdfPages(data) : null;
+  // PDF text is kept for search only ('' when the PDF has none).
+  if (type.kind === 'pdf') text = await extractPdfText(data);
 
   const { rows } = await pool.query(
     `INSERT INTO files (canvas_id, name, mime, size, data, text_content, status, error, x, y, node_id, pages)
@@ -1673,20 +1725,23 @@ const SEARCH_MAX_CHARS = 200;
 const SEARCH_MAX_RESULTS = 50;
 
 // One SELECT per place a term can be found. rank 0 = titles and prompts,
-// rank 1 = body text. The match is a case-insensitive substring; strpos on
-// the lowered text also gives where it is, for the snippet (about 40
-// characters before the match and 120 from there on).
+// rank 1 = body text. The match is a case-insensitive substring of the text
+// with every run of spaces and line breaks collapsed to one space (x.t), so a
+// phrase copied from a PDF matches however its lines were broken. strpos also
+// gives where the match is, for the snippet (about 40 characters before it
+// and 130 from there on).
 function searchSource({ type, table, alias, field, column, label, rank, textFilter }) {
-  const hit = `strpos(lower(${column}), lower($1))`;
+  const hit = 'strpos(lower(x.t), lower($1))';
   return `
     (SELECT '${type}' AS type, ${alias}.id, ${alias}.canvas_id, c.title AS canvas_title, '${field}' AS field, ${rank} AS rank,
             left(${label}, 120) AS label,
-            substring(${column} from greatest(1, ${hit} - 40) for 170) AS snippet,
+            substring(x.t from greatest(1, ${hit} - 40) for 170) AS snippet,
             ${hit} > 41 AS cut_start,
-            char_length(${column}) > greatest(1, ${hit} - 40) + 169 AS cut_end,
+            char_length(x.t) > greatest(1, ${hit} - 40) + 169 AS cut_end,
             ${alias}.created_at
        FROM ${table} ${alias}
-       JOIN canvases c ON c.id = ${alias}.canvas_id
+       JOIN canvases c ON c.id = ${alias}.canvas_id,
+            LATERAL (SELECT regexp_replace(${column}, '[\\s\\u00A0]+', ' ', 'g') AS t) x
       WHERE ${textFilter ? `${textFilter} AND ` : ''}${hit} > 0
         AND ($2::uuid IS NULL OR ${alias}.canvas_id = $2)
       ORDER BY ${alias}.created_at DESC
@@ -1705,9 +1760,10 @@ const SEARCH_SQL = [
 
 // GET /api/search?q=term&canvas_id=uuid (canvas_id optional: without it, every canvas).
 // Covers node prompts and replies, sticky text, file names and extracted
-// text, link titles and page text. At most 50 results, titles and prompts first.
+// text (text files, Word and PDF), link titles and page text. At most 50 results, titles and prompts first.
 app.get('/api/search', async (req, res) => {
-  const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  // Runs of spaces and line breaks count as one space, in the query as in the text.
+  const q = typeof req.query.q === 'string' ? req.query.q.replace(/\s+/g, ' ').trim() : '';
   if (q.length < SEARCH_MIN_CHARS) throw new HttpError(400, `Type at least ${SEARCH_MIN_CHARS} characters to search.`);
   if (q.length > SEARCH_MAX_CHARS) throw new HttpError(400, `The search text is too long (max ${SEARCH_MAX_CHARS} characters).`);
   const canvasId = req.query.canvas_id === undefined || req.query.canvas_id === '' ? null : requireUuid(req.query.canvas_id, 'canvas_id');
