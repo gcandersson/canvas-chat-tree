@@ -31,7 +31,7 @@ const SOURCE_TIMEOUT_MS = 15000;
 const SOURCE_MAX_BYTES = 5 * 1024 * 1024;
 const SOURCE_MAX_ID_CHARS = 200;
 const SOURCE_MAX_TITLE_CHARS = 300;
-const SOURCE_LIST_LIMIT = 100;
+const SOURCE_LIST_LIMIT = 2000;         // most items listed in the picker
 const SOURCE_CACHE_MS = 10 * 60 * 1000;         // a fetched transcript is kept in memory this long, nowhere else
 const SOURCE_CACHE_MAX_CHARS = 30 * 1000 * 1000; // across all cached transcripts; the oldest go first
 
@@ -1987,43 +1987,67 @@ function sourceDate(value) {
 
 const sourceSeconds = (value) => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null);
 
-// One row of the source's list, reduced to what the picker shows.
-function readSourceListItem(raw) {
-  if (!raw || typeof raw !== 'object') return null;
-  const id = sourceId(raw.id);
-  if (!id) return null;
-  return {
-    id,
-    title: sourceText(raw.title, SOURCE_MAX_TITLE_CHARS) || 'Untitled',
-    date: sourceDate(raw.date),
-    duration_seconds: sourceSeconds(raw.duration_seconds),
-  };
+// --- The adapter: the only place that knows the source's own API ----------
+//
+//   GET {SOURCE_URL}/books       -> { books: [{ id, title, created_at, duration_seconds, status }] }
+//   GET {SOURCE_URL}/books/:id   -> the same fields plus summary (string or null) and
+//                                   transcript: one string, one line per segment,
+//                                   like "[12:34] Speaker: text"
+//
+// Everything else in this file works with the internal item shape that
+// adaptSourceItem returns, so another source only needs another adapter.
+const SOURCE_PATHS = {
+  list: () => '/books',
+  item: (id) => `/books/${encodeURIComponent(id)}`,
+};
+const SOURCE_LIST_KEY = 'books';
+const SOURCE_READY = 'ready';
+
+// "12:34" or "1:02:03" as seconds.
+function clockToSeconds(clock) {
+  return clock.split(':').reduce((total, part) => total * 60 + Number(part), 0);
 }
 
-// A whole item: details plus the transcript as segments. A source may give
-// the transcript as one string in "text" instead; that becomes one segment
-// with no timestamp.
-function readSourceItem(raw, id) {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new SourceError('unreadable', 'The source sent an answer this app could not read.');
-  }
-  let segments = [];
-  if (Array.isArray(raw.segments)) {
-    for (const seg of raw.segments) {
-      if (!seg || typeof seg.text !== 'string') continue;
-      const text = seg.text.replace(/\u0000/g, '').trim();
-      if (!text) continue;
-      segments.push({ start: sourceSeconds(seg.start), speaker: sourceText(seg.speaker, 100) || null, text });
+// The transcript string as segments. A line that does not start with a
+// timestamp continues the segment before it.
+const SOURCE_LINE_RE = /^\[(\d{1,3}(?::\d{2}){1,2})\]\s*(?:([^:\n]{1,100}):\s+)?(.*)$/;
+function parseSourceTranscript(transcript) {
+  const segments = [];
+  for (const rawLine of transcript.replace(/\u0000/g, '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const m = SOURCE_LINE_RE.exec(line);
+    if (m) {
+      segments.push({ start: clockToSeconds(m[1]), speaker: m[2] ? m[2].trim() : null, text: m[3].trim() });
+    } else if (segments.length > 0) {
+      segments[segments.length - 1].text += `\n${line}`;
+    } else {
+      segments.push({ start: null, speaker: null, text: line });
     }
-  } else if (typeof raw.text === 'string' && raw.text.trim()) {
-    segments = [{ start: null, speaker: null, text: raw.text.replace(/\u0000/g, '').trim() }];
   }
-  const summary = typeof raw.summary === 'string' ? raw.summary.replace(/\u0000/g, '').trim() : '';
-  return {
+  return segments.filter((seg) => seg.text);
+}
+
+// One item from the source in the internal shape:
+//   { id, title, date, duration_seconds, status }                 (from the list)
+//   ... plus { summary, segments: [{ start, speaker, text }], chars }  (a whole item)
+// Returns null for a row that has no usable id.
+function adaptSourceItem(raw, { whole }) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const id = sourceId(raw.id);
+  if (!id) return null;
+  const item = {
     id,
     title: sourceText(raw.title, SOURCE_MAX_TITLE_CHARS) || 'Untitled',
-    date: sourceDate(raw.date),
+    date: sourceDate(raw.created_at),
     duration_seconds: sourceSeconds(raw.duration_seconds),
+    status: typeof raw.status === 'string' ? raw.status : null,
+  };
+  if (!whole) return item;
+  const summary = typeof raw.summary === 'string' ? raw.summary.replace(/\u0000/g, '').trim() : '';
+  const segments = typeof raw.transcript === 'string' ? parseSourceTranscript(raw.transcript) : [];
+  return {
+    ...item,
     summary: summary || null,
     segments,
     chars: segments.reduce((n, seg) => n + seg.text.length, 0),
@@ -2066,14 +2090,17 @@ async function getSourceItem(id) {
   const request = (async () => {
     let raw;
     try {
-      raw = await sourceGet(`/items/${encodeURIComponent(id)}`);
+      raw = await sourceGet(SOURCE_PATHS.item(id));
     } catch (err) {
       if (err instanceof SourceError && err.kind === 'missing') {
         throw new SourceError('missing', 'This item is no longer in the source.');
       }
       throw err;
     }
-    const item = readSourceItem(raw, id);
+    const item = adaptSourceItem(raw, { whole: true });
+    if (!item) throw new SourceError('unreadable', 'The source sent an answer this app could not read.');
+    if (item.status !== SOURCE_READY) throw new SourceError('missing', 'This item is not ready in the source yet.');
+    item.id = id; // the id the bubble stores, whatever form the source echoes it in
     dropFromSourceCache(id);
     const weight = item.chars + (item.summary ? item.summary.length : 0);
     sourceCache.set(id, { at: Date.now(), item, weight });
@@ -2098,37 +2125,16 @@ const sourceMeta = (item) => ({
   has_summary: Boolean(item.summary),
 });
 
+// Every item that is ready, in the source's own order (newest first).
 async function listSourceItems() {
-  const raw = await sourceGet(`/items?limit=${SOURCE_LIST_LIMIT}`);
-  const rows = Array.isArray(raw) ? raw : raw && Array.isArray(raw.items) ? raw.items : null;
+  const raw = await sourceGet(SOURCE_PATHS.list());
+  const rows = raw && Array.isArray(raw[SOURCE_LIST_KEY]) ? raw[SOURCE_LIST_KEY] : null;
   if (!rows) throw new SourceError('unreadable', 'The source sent an answer this app could not read.');
-  return rows.map(readSourceListItem).filter(Boolean).slice(0, SOURCE_LIST_LIMIT);
-}
-
-// Search across the source. Hits are grouped per item, keeping the first
-// passage found in each, so the picker lists every item once.
-async function searchSourceItems(q) {
-  const raw = await sourceGet(`/search?q=${encodeURIComponent(q)}&limit=${SOURCE_LIST_LIMIT}`);
-  const hits = Array.isArray(raw) ? raw : raw && Array.isArray(raw.hits) ? raw.hits : null;
-  if (!hits) throw new SourceError('unreadable', 'The source sent an answer this app could not read.');
-  const byItem = new Map();
-  for (const hit of hits) {
-    if (!hit || typeof hit !== 'object') continue;
-    const id = sourceId(hit.item_id);
-    if (!id) continue;
-    const found = byItem.get(id);
-    if (found) { found.hit_count += 1; continue; }
-    byItem.set(id, {
-      id,
-      title: sourceText(hit.title, SOURCE_MAX_TITLE_CHARS) || 'Untitled',
-      date: sourceDate(hit.date),
-      duration_seconds: null,
-      hit_count: 1,
-      hit_start: sourceSeconds(hit.start),
-      hit_text: sourceText(hit.text, 300) || null,
-    });
-  }
-  return [...byItem.values()].slice(0, SOURCE_LIST_LIMIT);
+  return rows
+    .map((row) => adaptSourceItem(row, { whole: false }))
+    .filter((item) => item && item.status === SOURCE_READY)
+    .slice(0, SOURCE_LIST_LIMIT)
+    .map(({ status, ...item }) => item);
 }
 
 // With no SOURCE_URL none of these routes exist.
@@ -2138,13 +2144,11 @@ const requireSource = (req, res, next) => {
 };
 app.use(['/api/source', '/api/sources', '/api/canvases/:id/sources'], requireSource);
 
-// The picker's list. With q (2 characters or more) it searches the source.
+// The picker's list: every ready item. The source has no search across
+// items, so the page filters this list by title itself.
 app.get('/api/source/items', async (req, res) => {
-  const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
-  if (q.length > 200) throw new HttpError(400, 'The search text is too long (max 200 characters).');
-  const searching = q.length >= 2;
-  const items = searching ? await searchSourceItems(q) : await listSourceItems();
-  res.json({ q: searching ? q : '', items });
+  res.set('Cache-Control', 'no-store');
+  res.json({ items: await listSourceItems() });
 });
 
 // Place a source bubble. The server asks the source for the item, so a bubble

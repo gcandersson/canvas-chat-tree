@@ -11,18 +11,18 @@ Let me bring transcripts from an external app onto a canvas without copying them
 - Fetched transcripts are cached in server memory for 10 minutes only. Nothing fetched from the source is written to the database.
 - If the source cannot be reached, nothing fails hard: the bubble shows a clear error with Retry, and an AI reply that should have used the source says the source could not be reached.
 
-## The source API (what the external app must serve)
-All requests are GET, with the header `Authorization: Bearer <SOURCE_TOKEN>` (left out when SOURCE_TOKEN is empty). All responses are JSON. SOURCE_URL is the base address, with or without a trailing slash.
+## The source API (what the external app serves)
+The source app is live and is not changed for this brief; this app's client matches it. All requests are GET, with the header `Authorization: Bearer <SOURCE_TOKEN>`. All responses are JSON. SOURCE_URL is the base address that the paths below are added to, with or without a trailing slash.
 
 | Request | Response |
 | --- | --- |
-| `GET {SOURCE_URL}/items?limit=N` | `{ "items": [ { "id", "title", "date", "duration_seconds" } ] }`, newest first |
-| `GET {SOURCE_URL}/items/{id}` | `{ "id", "title", "date", "duration_seconds", "summary", "segments": [ { "start", "speaker", "text" } ] }` |
-| `GET {SOURCE_URL}/search?q=TEXT&limit=N` | `{ "hits": [ { "item_id", "title", "date", "start", "text" } ] }` |
+| `GET {SOURCE_URL}/books` | `{ "books": [ { "id", "title", "created_at", "duration_seconds", "status" } ] }`, newest first |
+| `GET {SOURCE_URL}/books/:id` | The same fields plus `summary` (string or null) and `transcript`: one plain-text string, one line per segment, like `[12:34] Speaker: text` |
+| `GET {SOURCE_URL}/books/:id/search?q=TEXT` | `{ "matches": [ { "segment_index", "timestamp", "start_time", "end_time", "speaker", "text" } ] }` |
 
-- `id`: string, at most 200 characters. `title`: string. `date`: ISO 8601 date or date-time, optional. `duration_seconds`: number, optional.
-- `summary`: string, optional. `segments[].start`: seconds from the beginning, optional. `speaker`: string, optional. `text`: string.
-- Instead of `segments`, an item may give the whole transcript as one string in `text`; it is then shown without timestamps.
+- Only items whose `status` is `ready` are listed or can be placed.
+- There is no search across items. The picker's box filters the list by title in the browser. Search inside one item uses `/books/:id/search`.
+- One adapter in the server maps this API to an internal item shape (`id`, `title`, `date`, `duration_seconds`, `summary`, `segments` of `start`, `speaker`, `text`). Nothing outside the adapter knows the source's paths or field names, so the rest of the code stays generic.
 - "Length" on a bubble is the duration when the source gives one, otherwise the number of characters.
 
 ## Design rules
@@ -44,19 +44,19 @@ All requests are GET, with the header `Authorization: Bearer <SOURCE_TOKEN>` (le
 ## Units
 
 ### Unit 1 — Connect a source and place source bubbles
-- Server: read SOURCE_URL and SOURCE_TOKEN. A small source client (list, get, search) following pitfalls 1 to 3 and 8, with the 10-minute memory cache.
+- Server: read SOURCE_URL and SOURCE_TOKEN. A small source client (list and get in this unit, search inside an item in Unit 2) behind one adapter, following pitfalls 1 to 3 and 8, with the 10-minute memory cache.
 - `GET /api/health` and the page learn only whether a source is configured (true or false).
 - New table source_bubbles: id uuid pk, canvas_id uuid fk on delete cascade, source_item_id text, title text, x real, y real, node_id uuid null fk nodes on delete set null, context_mode text default 'off', created_at, updated_at.
-- API: `GET /api/source/items?q=` (list, or search when q is given), `POST /api/canvases/:id/sources` (body: source_item_id, x, y, node_id; the server checks the item exists and takes the title from the source), `GET /api/sources/:id`, `GET /api/sources/:id/meta` (live title, date, length), `PATCH /api/sources/:id` (x, y, node_id, context_mode), `DELETE /api/sources/:id`.
-- "+ Source" in the top bar, shown only when a source is configured. It opens a picker listing the items (title, date, length) with a search box; choosing one creates a source bubble at the middle of the view, attached to the selected card if there is one.
+- API: `GET /api/source/items` (every ready item), `POST /api/canvases/:id/sources` (body: source_item_id, x, y, node_id; the server checks the item exists and takes the title from the source), `GET /api/sources/:id`, `GET /api/sources/:id/meta` (live title, date, length), `PATCH /api/sources/:id` (x, y, node_id, context_mode), `DELETE /api/sources/:id`.
+- "+ Source" in the top bar, shown only when a source is configured. It opens a picker listing the items (title, date, length) with a box that filters by title; choosing one creates a source bubble at the middle of the view, attached to the selected card if there is one.
 - Source bubble, collapsed size: type icon, title, date and length (fetched live; a loading state, and an error with Retry when the source cannot be reached). Drag to move, delete with an in-bubble confirm. Attached bubbles follow their card and Tidy carries them along, like files.
-Verify: with no SOURCE_URL there is no "+ Source" button and /api/source/items answers 404; with a source configured the picker lists its items, search narrows them, choosing one places a bubble showing title, date and length; reload and it persists; the database row holds only the item id and title; the token appears in no browser response; stop the source and the bubble shows an error with Retry.
+Verify: with no SOURCE_URL there is no "+ Source" button and /api/source/items answers 404; with a source configured the picker lists its ready items, typing part of a title narrows them, choosing one places a bubble showing title, date and length; reload and it persists; the database row holds only the item id and title; the token appears in no browser response; stop the source and the bubble shows an error with Retry.
 
 ### Unit 2 — Three sizes
 - A size control on the bubble: collapsed, medium, large. The size is remembered per bubble in the browser.
 - Medium: the summary, plus a search box that searches inside this transcript and lists the hits with their timestamps.
 - Large: the full transcript, scrollable inside the bubble, with timestamps and speakers, and the same search box highlighting every hit, with a count and next/previous. Choosing a hit in medium opens large at that place.
-- API: `GET /api/sources/:id/transcript` (summary and segments, from the cache or live).
+- API: `GET /api/sources/:id/transcript` (summary and segments, from the cache or live) and `GET /api/sources/:id/search?q=` (passed to the source's search inside that item; hits with timestamps).
 - Scrolling inside a bubble scrolls the transcript, not the canvas. The other sizes never load the transcript until they are opened.
 Verify: switch between the three sizes; medium shows the summary and finds a phrase with timestamps; large scrolls the whole transcript and highlights hits; reload keeps the size; the canvas payload still contains no transcript text.
 

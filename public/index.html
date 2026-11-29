@@ -2451,28 +2451,34 @@
         </div>`;
     }
 
-    // The list of items in the source, with a search box. Choosing one places
-    // a source bubble on the canvas.
+    // The list of items in the source. The box filters the list by title
+    // (the source has no search across items). Choosing one places a source
+    // bubble on the canvas.
     function SourcePicker({ onPick, onClose }) {
       const [q, setQ] = useState('');
-      const [state, setState] = useState({ status: 'loading', items: [], error: null, forQ: '', since: Date.now() });
+      const [state, setState] = useState({ status: 'loading', items: [], error: null, since: Date.now() });
       const [active, setActive] = useState(0);
       const [attempt, setAttempt] = useState(0);
       const inputRef = useRef(null);
       const listRef = useRef(null);
-      const term = q.trim().length >= 2 ? q.trim() : '';
 
       useEffect(() => { inputRef.current.focus(); }, []);
       useEffect(() => {
         let current = true;
-        setState((prev) => ({ ...prev, status: 'loading', error: null, since: Date.now() }));
-        const timer = setTimeout(() => {
-          api('/api/source/items' + (term ? `?q=${encodeURIComponent(term)}` : '')).then(
-            (data) => { if (current) { setState({ status: 'ready', items: data.items, error: null, forQ: data.q }); setActive(0); } },
-            (err) => { if (current) setState({ status: 'error', items: [], error: err.message, forQ: term }); });
-        }, term ? 300 : 0);
-        return () => { current = false; clearTimeout(timer); };
-      }, [term, attempt]);
+        setState({ status: 'loading', items: [], error: null, since: Date.now() });
+        api('/api/source/items').then(
+          (data) => { if (current) setState({ status: 'ready', items: data.items, error: null }); },
+          (err) => { if (current) setState({ status: 'error', items: [], error: err.message }); });
+        return () => { current = false; };
+      }, [attempt]);
+
+      // Every word typed must be in the title, in any order.
+      const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+      const shown = words.length === 0 ? state.items : state.items.filter((item) => {
+        const title = item.title.toLowerCase();
+        return words.every((w) => title.includes(w));
+      });
+      useEffect(() => { setActive(0); }, [q]);
 
       useEffect(() => {
         const el = listRef.current && listRef.current.children[active];
@@ -2481,24 +2487,24 @@
 
       const onKeyDown = (e) => {
         if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onClose(); }
-        else if (e.key === 'ArrowDown') { e.preventDefault(); setActive((a) => Math.min(state.items.length - 1, a + 1)); }
+        else if (e.key === 'ArrowDown') { e.preventDefault(); setActive((a) => Math.min(shown.length - 1, a + 1)); }
         else if (e.key === 'ArrowUp') { e.preventDefault(); setActive((a) => Math.max(0, a - 1)); }
-        else if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); if (state.status === 'ready' && state.items[active]) onPick(state.items[active]); }
+        else if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); if (shown[active]) onPick(shown[active]); }
       };
 
       let body;
       if (state.status === 'error') body = html`<div class="search-state bad" role="alert"><span class="clip">${state.error}</span><button onClick=${() => setAttempt((a) => a + 1)}>Retry</button></div>`;
-      else if (state.status === 'loading' && state.items.length === 0) body = html`<div class="search-state"><${Spinner} label=${term ? 'Searching the source…' : 'Asking the source for its items…'} since=${state.since} /></div>`;
-      else if (state.items.length === 0) body = html`<div class="search-state">${state.forQ ? `Nothing in the source matches “${state.forQ}”.` : 'The source has no items yet.'}</div>`;
+      else if (state.status === 'loading') body = html`<div class="search-state"><${Spinner} label="Asking the source for its items…" since=${state.since} /></div>`;
+      else if (state.items.length === 0) body = html`<div class="search-state">The source has no items that are ready yet.</div>`;
+      else if (shown.length === 0) body = html`<div class="search-state">No title contains “${q.trim()}”.</div>`;
       else {
         body = html`
           <div class="search-list scroll" ref=${listRef} role="listbox">
-            ${state.items.map((item, i) => html`
+            ${shown.map((item, i) => html`
               <button key=${item.id} class=${'search-item' + (i === active ? ' on' : '')} role="option" aria-selected=${i === active} onMouseMove=${() => setActive(i)} onClick=${() => onPick(item)}>
                 <${SourceIcon} />
                 <span class="body">
-                  <div class="label">${item.title}<span class="where">${[sourceLine(item), item.hit_count > 1 ? `${item.hit_count} hits` : ''].filter(Boolean).join(' · ')}</span></div>
-                  ${item.hit_text && html`<div class="snip">${item.hit_start != null ? `${clock(item.hit_start)}  ` : ''}${item.hit_text}</div>`}
+                  <div class="label">${item.title}<span class="where">${sourceLine(item)}</span></div>
                 </span>
               </button>`)}
           </div>`;
@@ -2511,15 +2517,15 @@
               <input
                 ref=${inputRef}
                 type="search"
-                placeholder="Search the source…"
-                aria-label="Search the source"
+                placeholder="Filter by title…"
+                aria-label="Filter the source's items by title"
                 value=${q}
                 onInput=${(e) => setQ(e.target.value)}
               />
             </div>
             ${body}
             <div class="search-foot">
-              ${state.status === 'loading' && state.items.length > 0 ? 'Asking the source… ' : ''}${state.items.length > 0 ? `${state.items.length} ${state.items.length === 1 ? 'item' : 'items'} · ` : ''}Choose one to place it on the canvas · ↑ ↓ to move · Enter to choose · Esc to close
+              ${state.status === 'ready' ? `${shown.length}${shown.length !== state.items.length ? ` of ${state.items.length}` : ''} ${state.items.length === 1 ? 'item' : 'items'} · ` : ''}Choose one to place it on the canvas · ↑ ↓ to move · Enter to choose · Esc to close
             </div>
           </div>
         </div>`;
