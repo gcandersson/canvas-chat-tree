@@ -1481,7 +1481,7 @@
                   key=${c.kind + c.id}
                   class=${'chip ' + c.scope}
                   style=${c.scope === 'branch' ? { '--chip': c.accent } : null}
-                  title=${`${c.kind === 'file' ? 'File' : c.kind === 'link' ? 'Link' : 'Note'}: ${c.label} · ${c.scope === 'canvas' ? 'whole canvas' : c.own ? 'attached to this node' : `attached to “${c.from}”`}. Click to show it.`}
+                  title=${`${c.kind === 'file' ? 'File' : c.kind === 'link' ? 'Link' : c.kind === 'source' ? 'Source' : 'Note'}: ${c.label} · ${c.scope === 'canvas' ? 'whole canvas' : c.own ? 'attached to this node' : `attached to “${c.from}”`}. Click to show it.`}
                   onClick=${() => onChip(c.kind, c.id)}
                 ><${ModeIcon} mode=${c.scope} /><span class="chip-text">${c.label}</span></button>`)}
               ${chips.length > 3 && html`<span class="chip more" title=${chips.slice(3).map((c) => c.label).join('\n')}>+${chips.length - 3}</span>`}
@@ -1737,8 +1737,9 @@
     // --- File bubbles -------------------------------------------------------
 
     // The coloured type badge: PDF, IMG, DOC, or the ending of a text file.
-    function FileIcon({ name, big, link }) {
+    function FileIcon({ name, big, link, source }) {
       if (link) return html`<span class=${'file-icon k-link' + (big ? ' big' : '')} aria-hidden="true">LINK</span>`;
+      if (source) return html`<span class=${'file-icon k-source' + (big ? ' big' : '')} aria-hidden="true">SRC</span>`;
       const kind = fileKind(name);
       const label = kind === 'pdf' ? 'PDF' : kind === 'image' ? 'IMG' : kind === 'word' ? 'DOC' : kind === 'text' ? fileExt(name).toUpperCase() : 'FILE';
       return html`<span class=${'file-icon k-' + kind + (big ? ' big' : '')} aria-hidden="true">${label}</span>`;
@@ -2165,7 +2166,7 @@
           ${data.items.map((item) => html`
             <div key=${item.type + item.id}>
               <div class=${'ctx-note' + (item.included ? '' : ' out')}>
-                ${item.type === 'file' ? html`<${FileIcon} name=${item.name} />` : item.type === 'link' ? html`<${FileIcon} link=${true} />` : html`<span class="glyph"><${NoteIcon} /></span>`}
+                ${item.type === 'file' ? html`<${FileIcon} name=${item.name} />` : item.type === 'link' ? html`<${FileIcon} link=${true} />` : item.type === 'source' ? html`<${FileIcon} source=${true} />` : html`<span class="glyph"><${NoteIcon} /></span>`}
                 <button class="line" onClick=${() => onShow(item.type === 'note' ? 'sticky' : item.type, item.id)} title="Show it on the canvas">${item.name}</button>
                 <span class="tag" title=${item.scope === 'canvas' ? 'Set to Whole canvas' : `Attached to “${item.node_title}” with This branch`}>${item.scope === 'canvas' ? 'whole canvas' : item.node_id === node.id ? 'this node' : `from “${snippet(item.node_title || '', 18)}”`}</span>
                 <span class=${'tag ' + (item.included ? 'ok' : 'bad')}>${item.included ? 'included' : 'left out'}</span>
@@ -2251,7 +2252,7 @@
 
     // Side panel: what the AI gets with every prompt on this canvas.
     // Mounted once per canvas (it is keyed by canvas id).
-    function ContextPanel({ canvas, stickies, files, links, nodes, colours, onSaveInstructions, onSetMode, onShowBubble, onShowNode, onClose }) {
+    function ContextPanel({ canvas, stickies, files, links, sources, nodes, colours, onSaveInstructions, onSetMode, onShowBubble, onShowNode, onClose }) {
       const [draft, setDraft] = useState(canvas.instructions || '');
       const [save, setSave] = useState({ state: 'idle', error: null }); // idle | saving | saved | failed
       const draftRef = useRef(draft);
@@ -2289,7 +2290,8 @@
       const pinned = stickies.filter((st) => modeOf(st) === 'canvas');
       const canvasFiles = files.filter((f) => modeOf(f) === 'canvas');
       const canvasLinks = links.filter((l) => modeOf(l) === 'canvas');
-      const canvasCount = pinned.length + canvasFiles.length + canvasLinks.length;
+      const canvasSources = sources.filter((b) => modeOf(b) === 'canvas');
+      const canvasCount = pinned.length + canvasFiles.length + canvasLinks.length + canvasSources.length;
 
       // Branch context, grouped by the node each item is attached to (nodes in creation order).
       const groups = [];
@@ -2298,6 +2300,7 @@
           ...stickies.filter((st) => st.node_id === node.id && modeOf(st) === 'branch').map((st) => ({ kind: 'sticky', item: st })),
           ...files.filter((f) => f.node_id === node.id && modeOf(f) === 'branch').map((f) => ({ kind: 'file', item: f })),
           ...links.filter((l) => l.node_id === node.id && modeOf(l) === 'branch').map((l) => ({ kind: 'link', item: l })),
+          ...sources.filter((b) => b.node_id === node.id && modeOf(b) === 'branch').map((b) => ({ kind: 'source', item: b })),
         ];
         if (items.length > 0) groups.push({ node, items });
       }
@@ -2309,8 +2312,8 @@
           <div key=${kind + item.id} class=${'ctx-note' + (empty ? ' out' : '')}>
             ${kind === 'sticky'
               ? html`<span class="swatch" style=${{ '--dot': STICKY_LINE[item.color] || STICKY_LINE.yellow }}></span>`
-              : html`<${FileIcon} name=${item.name || ''} link=${kind === 'link'} />`}
-            <button class="line" onClick=${() => onShowBubble(kind, item.id)} title="Show it on the canvas">${kind === 'file' ? item.name : kind === 'link' ? linkLabel(item) : empty ? '(empty note)' : firstLine(item.content)}</button>
+              : html`<${FileIcon} name=${item.name || ''} link=${kind === 'link'} source=${kind === 'source'} />`}
+            <button class="line" onClick=${() => onShowBubble(kind, item.id)} title="Show it on the canvas">${kind === 'file' ? item.name : kind === 'link' ? linkLabel(item) : kind === 'source' ? item.title : empty ? '(empty note)' : firstLine(item.content)}</button>
             ${empty && html`<span class="tag">empty, not sent</span>`}
             <button class="unpin" onClick=${() => onSetMode(kind, item.id, 'off')} title="Set its AI context to Off">Turn off</button>
           </div>`;
@@ -2332,7 +2335,7 @@
           </div>
           <div class="reader-scroll scroll">
             <p class="ctx-intro">What the AI is given on this canvas, besides the path to the node. Other canvases are not affected.</p>
-            <p class="ctx-intro">Each prompt can carry up to 40,000 characters of notes, text files and link text, 3 PDFs (100 pages each) and 5 images. When there is more, the items closest to the node win and whole-canvas items go last. Open a node with Expand to see exactly what it gets.</p>
+            <p class="ctx-intro">Each prompt can carry up to 40,000 characters of notes, text files and link text, 3 PDFs (100 pages each) and 5 images. A source has its own allowance: up to 300,000 characters each, fetched from the source when the prompt is sent. When there is more, the items closest to the node win and whole-canvas items go last. Open a node with Expand to see exactly what it gets.</p>
 
             <div class="reader-label">Instructions</div>
             <textarea
@@ -2353,6 +2356,7 @@
             ${pinned.map((st) => row('sticky', st))}
             ${canvasFiles.map((f) => row('file', f))}
             ${canvasLinks.map((l) => row('link', l))}
+            ${canvasSources.map((b) => row('source', b))}
 
             <div class="reader-label ctx-section">
               Attached to branches
@@ -2629,7 +2633,7 @@
     // date and length as the source gives them right now. Medium adds the
     // summary and a search; large shows the whole transcript. The transcript
     // is only fetched when the large size is opened.
-    function SourceBubble({ source, x, y, size, onSize, isDragging, onPath, save, removal, onHeight, onDragStart, onDragMove, onDragEnd, onAskDelete, onCancelDelete, onDelete, onRetrySave }) {
+    function SourceBubble({ source, x, y, size, onSize, isDragging, onPath, save, removal, onHeight, onDragStart, onDragMove, onDragEnd, onAskDelete, onCancelDelete, onDelete, onRetrySave, ctx }) {
       const ref = useRef(null);
       const meta = useSourceLoad('meta', source.id);
       const [q, setQ] = useState('');        // the search text, shared by the medium and large sizes
@@ -2645,7 +2649,7 @@
       }, [source.id, onHeight]);
 
       const stop = (e) => e.stopPropagation();
-      const inBar = (e) => e.target.closest('.filebub-bar, .source-meta button, .source-size, .source-body');
+      const inBar = (e) => e.target.closest('.filebub-bar, .source-meta button, .source-size, .source-body, .bubble-menu, .attach-handle');
 
       let line;
       if (meta.status === 'loading') line = html`<${Spinner} label="Asking the source…" since=${meta.since} />`;
@@ -2665,15 +2669,16 @@
         bar = html`
           ${failedSave
             ? html`<span class="state bad" title=${save.error}>Not saved</span>`
-            : html`<span class="state" title="The transcript stays in the source; this bubble only points to it">From the source</span>`}
+            : html`<span class="state" title="The transcript stays in the source; this bubble only points to it. When it is in AI context, the transcript is fetched from the source each time a prompt is sent.">From the source</span>`}
           ${failedSave && html`<button onClick=${() => onRetrySave(source.id)}>Retry</button>`}
+          <${ContextButton} kind="source" item=${source} ctx=${ctx} className="" />
           <button class="x" title="Remove this bubble (the item stays in the source)" aria-label="Remove this source bubble" onClick=${() => onAskDelete(source.id)}>×</button>`;
       }
 
       const title = meta.status === 'ready' ? meta.data.title : source.title;
       return html`
         <div
-          class=${'filebub source size-' + size + (isDragging ? ' dragging' : '') + (onPath ? ' onpath' : '') + (meta.status === 'error' ? ' bad' : '')}
+          class=${'filebub source size-' + size + (isDragging ? ' dragging' : '') + (onPath ? ' onpath' : '') + (meta.status === 'error' ? ' bad' : '') + (ctx.menuOpen ? ' menu-open' : '')}
           ref=${ref}
           data-source=${source.id}
           style=${{ left: x + 'px', top: y + 'px', width: SOURCE_W[size] + 'px' }}
@@ -2694,6 +2699,7 @@
           ${size === 'medium' && html`<${SourceMedium} id=${source.id} q=${q} setQ=${setQ} onOpenHit=${(hit) => { setJump(hit); onSize(source.id, 'large'); }} />`}
           ${size === 'large' && html`<${SourceLarge} id=${source.id} q=${q} setQ=${setQ} jump=${jump} onJumped=${() => setJump(null)} />`}
           <div class="filebub-bar" onPointerDown=${stop}>${bar}</div>
+          <${BubbleExtras} kind="source" item=${source} ctx=${ctx} />
         </div>`;
     }
 
@@ -5050,7 +5056,7 @@
           ...placedStickies.map((p) => ({ item: p.st, x: p.x, y: p.y })),
         ].find((p) => p.item.id === linking.id);
         if (item) {
-          const rect = { x: item.x, y: item.y, w: linking.kind === 'sticky' ? STICKY_W : FILE_W, h: stickyHeights[linking.id] || (linking.kind === 'sticky' ? 120 : FILE_H) };
+          const rect = { x: item.x, y: item.y, w: linking.kind === 'sticky' ? STICKY_W : linking.kind === 'source' ? SOURCE_W[sizeOfSource(linking.id)] : FILE_W, h: stickyHeights[linking.id] || (linking.kind === 'sticky' ? 120 : FILE_H) };
           const from = borderPoint(rect, linking.x, linking.y);
           edges.push(html`<line key="link-draft" class="link-draft" x1=${from.x} y1=${from.y} x2=${linking.x} y2=${linking.y} />`);
         }
@@ -5072,16 +5078,17 @@
       const isEmpty = ready && doc.nodes.length === 0;
       const composerParent = composer && composer.parentId ? byId.get(composer.parentId) : null;
       const readerNode = readerId ? byId.get(readerId) : null;
-      const contextCount = doc.stickies.filter((st) => modeOf(st) !== 'off').length + doc.files.filter((f) => modeOf(f) !== 'off').length + doc.links.filter((l) => modeOf(l) !== 'off').length;
+      const contextCount = doc.stickies.filter((st) => modeOf(st) !== 'off').length + doc.files.filter((f) => modeOf(f) !== 'off').length + doc.links.filter((l) => modeOf(l) !== 'off').length + doc.sources.filter((b) => modeOf(b) !== 'off').length;
 
       // Context chips: what each node can see. Its own branch items first, then
       // each ancestor's (nearest first), then everything on the whole canvas.
       const accentOf = (nodeId) => `var(--branch-${colours.get(nodeId)})`;
-      const chipOf = (kind, item) => ({ kind, id: item.id, label: kind === 'file' ? item.name : kind === 'link' ? linkLabel(item) : snippet(firstLine(item.content), 40) });
+      const chipOf = (kind, item) => ({ kind, id: item.id, label: kind === 'file' ? item.name : kind === 'link' ? linkLabel(item) : kind === 'source' ? item.title : snippet(firstLine(item.content), 40) });
       const usable = [
         ...doc.stickies.filter((st) => (st.content || '').trim()).map((st) => ({ kind: 'sticky', item: st })),
         ...doc.files.map((f) => ({ kind: 'file', item: f })),
         ...doc.links.map((l) => ({ kind: 'link', item: l })),
+        ...doc.sources.map((b) => ({ kind: 'source', item: b })),
       ];
       const canvasChips = usable.filter(({ item }) => modeOf(item) === 'canvas').map(({ kind, item }) => ({ ...chipOf(kind, item), scope: 'canvas' }));
       const branchItems = new Map(); // node id -> [{ kind, item }]
@@ -5121,7 +5128,7 @@
         if (!item) return;
         if (item.node_id) uncollapseAbove(item.node_id, false);
         const pos = stickyPosition(item, byId);
-        const w = kind === 'sticky' ? STICKY_W : FILE_W;
+        const w = kind === 'sticky' ? STICKY_W : kind === 'source' ? SOURCE_W[sizeOfSource(id)] : FILE_W;
         centreOn({ x: pos.x + w / 2, y: pos.y + (stickyHeights[id] || (kind === 'sticky' ? 120 : FILE_H)) / 2 });
       };
       const showNode = (id) => {
@@ -5178,7 +5185,7 @@
         if (!found) return undefined;
         let el = null;
         const start = setTimeout(() => {
-          el = document.querySelector(`[data-id="${found.id}"], [data-sticky="${found.id}"], [data-file="${found.id}"], [data-link="${found.id}"]`);
+          el = document.querySelector(`[data-id="${found.id}"], [data-sticky="${found.id}"], [data-file="${found.id}"], [data-link="${found.id}"], [data-source="${found.id}"]`);
           if (el) el.classList.add('found');
         }, 60);
         const stop = setTimeout(() => { if (el) el.classList.remove('found'); }, 2200);
@@ -5205,9 +5212,10 @@
       const contextSig = doc.stickies.map((st) => `${st.id}:${modeOf(st)}:${st.node_id || ''}:${(st.content || '').length}`).join('|')
         + '#' + doc.files.map((f) => `${f.id}:${modeOf(f)}:${f.node_id || ''}`).join('|')
         + '#' + doc.links.map((l) => `${l.id}:${modeOf(l)}:${l.node_id || ''}:${l.status}:${l.fetched_at || ''}`).join('|')
+        + '#' + doc.sources.map((b) => `${b.id}:${modeOf(b)}:${b.node_id || ''}`).join('|')
         + '#' + Object.values(stickySaves).filter((sv) => sv.state === 'saving').length;
       const pickItem = attachPick ? findBubble(attachPick.kind, attachPick.id) : null;
-      const pickName = pickItem ? (attachPick.kind === 'file' ? pickItem.name : attachPick.kind === 'link' ? linkLabel(pickItem) : snippet(firstLine(pickItem.content) || 'this note', 40)) : '';
+      const pickName = pickItem ? (attachPick.kind === 'file' ? pickItem.name : attachPick.kind === 'link' ? linkLabel(pickItem) : attachPick.kind === 'source' ? pickItem.title : snippet(firstLine(pickItem.content) || 'this note', 40)) : '';
       const showGhost = composer && composer.x !== null && !isEmpty;
       if (showGhost && composerParent && heights[composerParent.id] !== undefined) {
         edges.push(html`<path key="draft" class="draft" d=${curve(composerParent.x + CARD_W / 2, composerParent.y + heights[composerParent.id], composer.x + CARD_W / 2, composer.y)} />`);
@@ -5476,6 +5484,7 @@
                 y=${y}
                 size=${sizeOfSource(b.id)}
                 onSize=${setSourceSize}
+                ctx=${bubbleCtx(b)}
                 isDragging=${draggingFile === b.id}
                 onPath=${!!b.node_id && activePath.has(b.node_id)}
                 save=${stickySaves[b.id]}
@@ -5530,6 +5539,7 @@
               stickies=${doc.stickies}
               files=${doc.files}
               links=${doc.links}
+              sources=${doc.sources}
               nodes=${doc.nodes}
               colours=${colours}
               onSaveInstructions=${saveInstructions}

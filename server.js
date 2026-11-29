@@ -72,6 +72,8 @@ const CONTEXT_MAX_PDFS = 3;
 const CONTEXT_MAX_PDF_PAGES = 100;
 const CONTEXT_MAX_IMAGES = 5;
 const CONTEXT_MAX_IMAGE_BYTES = 5 * 1024 * 1024;   // the API's own limit per image
+const CONTEXT_SOURCE_CHARS = 300000;         // per source, outside the text budget above
+const CONTEXT_SOURCES_TOTAL_CHARS = 600000;  // all sources in one prompt together, to stay inside the model's limits
 const CONTEXT_MAX_BINARY_BYTES = 20 * 1024 * 1024; // PDFs and images together, to stay well inside the request limit
 const STICKY_COLORS = ['yellow', 'green', 'blue', 'pink', 'purple'];
 const MAX_FILE_BYTES = 10 * 1024 * 1024; // hard limit per uploaded file
@@ -102,8 +104,10 @@ const SYSTEM_PROMPT =
   'The user is exploring ideas on a branching canvas, where each exchange is a node and any node ' +
   'can be branched in a new direction. You see only the path of exchanges leading to the current ' +
   'prompt. Material the user has attached (notes, files, images, web pages) appears in the conversation as ' +
-  'labelled blocks such as [Note], [File: name] or [Link: title], placed before the prompt it belongs to; use it ' +
-  'when it is relevant. Notes and files can be attached or pinned after earlier replies were ' +
+  'labelled blocks such as [Note], [File: name], [Link: title] or [Source: title] (a transcript), placed before the prompt it belongs to; use it ' +
+  'when it is relevant. If a [Source: title] block says the source could not be reached, its transcript ' +
+  'is missing from this request: say so plainly at the start of your reply, do not guess what it ' +
+  'contains, and answer as well as you can without it. Notes and files can be attached or pinned after earlier replies were ' +
   'written. If an earlier reply in the path said some material was missing or could not be seen, ' +
   'that was accurate at the time and is not an error to apologise for; just use the material that ' +
   'is available now. Answer the latest prompt clearly and concisely. You may use simple Markdown (bold, ' +
@@ -470,6 +474,22 @@ const noteName = (content) => {
 };
 const kindOfMime = (mime) => (mime === 'application/pdf' ? 'pdf' : mime.startsWith('image/') ? 'image' : 'text');
 
+// "1:02:05" or "12:34" for a place in a transcript.
+function secondsToClock(seconds) {
+  const t = Math.max(0, Math.floor(seconds));
+  const h = Math.floor(t / 3600);
+  const m = Math.floor((t % 3600) / 60);
+  const sec = String(t % 60).padStart(2, '0');
+  return h ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${String(m).padStart(2, '0')}:${sec}`;
+}
+
+// A source item's transcript as the AI gets it: one line per segment.
+function sourceTranscriptText(item) {
+  return item.segments
+    .map((seg) => `${seg.start !== null ? `[${secondsToClock(seg.start)}] ` : ''}${seg.speaker ? `${seg.speaker}: ` : ''}${seg.text}`)
+    .join('\n');
+}
+
 // Decide what the AI gets for one node. Returns the path and every context
 // item in priority order (the node's own items, then each ancestor's, nearest
 // first, then the canvas items), each marked included or left out with the
@@ -484,7 +504,15 @@ async function planContext(nodeId) {
   );
   const canvasId = canvas.rows[0].id;
 
-  const [stickies, files, links] = await Promise.all([
+  const [sources, stickies, files, links] = await Promise.all([
+    SOURCE_ON
+      ? pool.query(
+        `SELECT id, source_item_id, title, node_id, context_mode, created_at
+           FROM source_bubbles
+          WHERE canvas_id = $1
+            AND (context_mode = 'canvas' OR (context_mode = 'branch' AND node_id = ANY($2::uuid[])))`,
+        [canvasId, pathIds])
+      : { rows: [] },
     pool.query(
       `SELECT id, content, node_id, context_mode, created_at
          FROM stickies
@@ -518,7 +546,25 @@ async function planContext(nodeId) {
     await pool.query('UPDATE files SET pages = $2 WHERE id = $1', [file.id, file.pages]);
   }
 
+  // Each source in context is fetched now (from the ten-minute memory or
+  // live), all at once. A source that fails is remembered as failed: it
+  // never fails the plan.
+  const fetched = await Promise.all(sources.rows.map((row) =>
+    getSourceItem(row.source_item_id).then(
+      (item) => ({ item }),
+      (err) => {
+        if (!(err instanceof SourceError)) console.error(`[source] bubble ${row.id} failed:`, err);
+        return { error: err instanceof SourceError ? err.message : 'The source could not be read.' };
+      })));
+
   const all = [
+    ...sources.rows.map((b, i) => {
+      const text = fetched[i].item ? sourceTranscriptText(fetched[i].item) : '';
+      return {
+        type: 'source', id: b.id, kind: 'source', name: fetched[i].item ? fetched[i].item.title : b.title,
+        chars: text.length, row: b, text, sourceItem: fetched[i].item || null, sourceError: fetched[i].error || null,
+      };
+    }),
     ...stickies.rows.map((st) => ({
       type: 'note', id: st.id, kind: 'text', name: noteName(st.content) || '(empty note)',
       chars: st.content.trim().length, row: st,
@@ -545,12 +591,23 @@ async function planContext(nodeId) {
     ordered.push({ ...item, scope: 'canvas', node_id: null, node_title: null });
   }
 
-  const used = { chars: 0, pdfs: 0, images: 0, bytes: 0 };
+  const used = { chars: 0, pdfs: 0, images: 0, bytes: 0, sources: 0, sourceChars: 0 };
   const leave = (item, code, text) => { item.included = false; item.reason = { code, text }; };
   for (const item of ordered) {
     item.included = true;
     item.reason = null;
-    if (item.type === 'file' && item.row.status === 'error') {
+    if (item.type === 'source') {
+      const n = item.chars.toLocaleString('en-GB');
+      if (item.sourceError) {
+        leave(item, 'unreachable', item.sourceError);
+        item.tellAi = true; // the AI is told in its place, so the reply can say so
+      } else if (item.chars === 0) leave(item, 'empty', 'The source has no transcript text for this item.');
+      else if (item.chars > CONTEXT_SOURCE_CHARS) {
+        leave(item, 'budget', `The transcript has ${n} characters (max ${CONTEXT_SOURCE_CHARS.toLocaleString('en-GB')} per source).`);
+      } else if (used.sourceChars + item.chars > CONTEXT_SOURCES_TOTAL_CHARS) {
+        leave(item, 'budget', `Over the total for sources in one prompt: it has ${n} characters and ${Math.max(0, CONTEXT_SOURCES_TOTAL_CHARS - used.sourceChars).toLocaleString('en-GB')} of ${CONTEXT_SOURCES_TOTAL_CHARS.toLocaleString('en-GB')} are left.`);
+      } else { used.sources += 1; used.sourceChars += item.chars; }
+    } else if (item.type === 'file' && item.row.status === 'error') {
       leave(item, 'error', item.row.error || 'This file could not be read.');
     } else if (item.type === 'link' && item.row.status === 'processing') {
       leave(item, 'error', 'The page is still being fetched.');
@@ -597,9 +654,27 @@ function buildSystemBlocks(plan) {
 // images as image blocks, everything else as labelled text. Items go oldest
 // first, so the blocks stay in the same order from one request to the next.
 async function blocksFor(items) {
-  const sorted = [...items].sort((x, y) => (x.row.created_at < y.row.created_at ? -1 : x.row.created_at > y.row.created_at ? 1 : x.id < y.id ? -1 : 1));
+  const byAge = (x, y) => (x.row.created_at < y.row.created_at ? -1 : x.row.created_at > y.row.created_at ? 1 : x.id < y.id ? -1 : 1);
+  // Sources go first: they are the largest and change the least, so the
+  // cached part of the request stays the same when a note next to them changes.
+  // A source that could not be reached leaves only a short note, which goes
+  // last so that it never sits inside the cached part.
+  const sorted = [
+    ...items.filter((item) => item.type === 'source' && !item.tellAi).sort(byAge),
+    ...items.filter((item) => item.type !== 'source').sort(byAge),
+    ...items.filter((item) => item.tellAi).sort(byAge),
+  ];
   const blocks = [];
   for (const item of sorted) {
+    if (item.type === 'source') {
+      if (item.tellAi) {
+        blocks.push({ type: 'text', text: `[Source: ${item.name}]\nThe transcript could not be fetched for this request, so it is not included. Reason: ${item.reason.text}`, sourceChars: 0, transient: true });
+      } else {
+        const about = [item.sourceItem.date ? `Date: ${item.sourceItem.date.slice(0, 10)}` : '', item.sourceItem.duration_seconds !== null ? `Length: ${secondsToClock(item.sourceItem.duration_seconds)}` : ''].filter(Boolean).join(' · ');
+        blocks.push({ type: 'text', text: `[Source: ${item.name}]\n${about ? `${about}\n` : ''}Transcript:\n\n${item.text}`, sourceChars: item.chars });
+      }
+      continue;
+    }
     if (item.type === 'note') {
       blocks.push({ type: 'text', text: `[Note]\n${item.row.content.trim()}` });
       continue;
@@ -635,18 +710,27 @@ async function blocksFor(items) {
 // prompt, with cache_control on the last of them. A node's branch items sit
 // in that node's user message, before its prompt.
 async function buildMessages(plan) {
-  const included = plan.items.filter((item) => item.included);
+  // Included items, plus sources that could not be reached: the AI is told
+  // about those in the place where the transcript would have been.
+  const included = plan.items.filter((item) => item.included || item.tellAi);
   const messages = [];
+  const branchSourceBlocks = []; // the last source block of each node's own items
   const last = plan.pathRows.length - 1;
   for (let i = 0; i <= last; i++) {
     const row = plan.pathRows[i];
     const blocks = [];
     if (i === 0) {
       const canvasBlocks = await blocksFor(included.filter((item) => item.scope === 'canvas'));
-      if (canvasBlocks.length > 0) canvasBlocks[canvasBlocks.length - 1].cache_control = { type: 'ephemeral' };
+      const stable = canvasBlocks.filter((block) => !block.transient);
+      if (stable.length > 0) stable[stable.length - 1].cache_control = { type: 'ephemeral' };
       blocks.push(...canvasBlocks);
     }
-    blocks.push(...await blocksFor(included.filter((item) => item.scope === 'branch' && item.node_id === row.id)));
+    const branchBlocks = await blocksFor(included.filter((item) => item.scope === 'branch' && item.node_id === row.id));
+    const sourceBlocks = branchBlocks.filter((block) => block.sourceChars > 0);
+    if (sourceBlocks.length > 0) {
+      branchSourceBlocks.push({ block: sourceBlocks[sourceBlocks.length - 1], chars: sourceBlocks.reduce((n, block) => n + block.sourceChars, 0) });
+    }
+    blocks.push(...branchBlocks);
     if (blocks.length === 0) messages.push({ role: 'user', content: row.prompt });
     else messages.push({ role: 'user', content: [...blocks, { type: 'text', text: row.prompt }] });
     if (i < last) {
@@ -655,6 +739,15 @@ async function buildMessages(plan) {
       }
       messages.push({ role: 'assistant', content: row.reply });
     }
+  }
+
+  // Cache breakpoints: the API allows four per request. The system prompt
+  // has one and the whole-canvas material at most one, so two are left for
+  // sources attached to branches; the largest get them.
+  branchSourceBlocks.sort((x, y) => y.chars - x.chars);
+  for (const { block } of branchSourceBlocks.slice(0, 2)) block.cache_control = { type: 'ephemeral' };
+  for (const message of messages) {
+    if (Array.isArray(message.content)) for (const block of message.content) { delete block.sourceChars; delete block.transient; }
   }
   return messages;
 }
@@ -729,6 +822,9 @@ async function answerNode(nodeId) {
     const messages = await buildMessages(plan);
     // Recorded with the reply, so the reader can show what it actually used.
     const contextUsed = plan.items.filter((item) => item.included).map((item) => ({ type: item.type, id: item.id, name: item.name }));
+    for (const item of plan.items) {
+      if (item.tellAi) console.warn(`[ai] node ${nodeId}: source "${item.name}" left out: ${item.reason.text}`);
+    }
 
     const stream = getAnthropic().messages.stream({
       model: ASK_MODEL,
@@ -745,6 +841,10 @@ async function answerNode(nodeId) {
       }
     }
     const response = await stream.finalMessage();
+    if (response.usage) {
+      const u = response.usage;
+      console.log(`[ai] node ${nodeId}: input ${u.input_tokens || 0}, cache write ${u.cache_creation_input_tokens || 0}, cache read ${u.cache_read_input_tokens || 0}, output ${u.output_tokens || 0} tokens`);
+    }
 
     let reply = response.content
       .filter((block) => block.type === 'text')
@@ -1129,8 +1229,8 @@ app.get('/api/nodes/:id/context', async (req, res) => {
   if (!plan) throw new HttpError(404, 'Node not found.');
   res.json({
     items: plan.items.map(publicItem),
-    used: { chars: plan.used.chars, pdfs: plan.used.pdfs, images: plan.used.images },
-    limits: { chars: CONTEXT_TEXT_CHARS, pdfs: CONTEXT_MAX_PDFS, images: CONTEXT_MAX_IMAGES, pdf_pages: CONTEXT_MAX_PDF_PAGES },
+    used: { chars: plan.used.chars, pdfs: plan.used.pdfs, images: plan.used.images, sources: plan.used.sources, source_chars: plan.used.sourceChars },
+    limits: { chars: CONTEXT_TEXT_CHARS, pdfs: CONTEXT_MAX_PDFS, images: CONTEXT_MAX_IMAGES, pdf_pages: CONTEXT_MAX_PDF_PAGES, source_chars: CONTEXT_SOURCE_CHARS, sources_total_chars: CONTEXT_SOURCES_TOTAL_CHARS },
   });
 });
 
