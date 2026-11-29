@@ -31,6 +31,8 @@ const SOURCE_TIMEOUT_MS = 15000;
 const SOURCE_MAX_BYTES = 5 * 1024 * 1024;
 const SOURCE_MAX_ID_CHARS = 200;
 const SOURCE_MAX_TITLE_CHARS = 300;
+const SOURCE_MAX_HITS = 200;            // most search hits passed on to the page
+const SOURCE_MAX_HIT_CHARS = 2000;      // most characters of one hit's text
 const SOURCE_LIST_LIMIT = 2000;         // most items listed in the picker
 const SOURCE_CACHE_MS = 10 * 60 * 1000;         // a fetched transcript is kept in memory this long, nowhere else
 const SOURCE_CACHE_MAX_CHARS = 30 * 1000 * 1000; // across all cached transcripts; the oldest go first
@@ -1993,13 +1995,18 @@ const sourceSeconds = (value) => (typeof value === 'number' && Number.isFinite(v
 //   GET {SOURCE_URL}/books/:id   -> the same fields plus summary (string or null) and
 //                                   transcript: one string, one line per segment,
 //                                   like "[12:34] Speaker: text"
+//   GET {SOURCE_URL}/books/:id/search?q=
+//                                -> { matches: [{ segment_index, timestamp, start_time,
+//                                     end_time, speaker, text }] }
 //
 // Everything else in this file works with the internal item shape that
 // adaptSourceItem returns, so another source only needs another adapter.
 const SOURCE_PATHS = {
   list: () => '/books',
   item: (id) => `/books/${encodeURIComponent(id)}`,
+  search: (id, q) => `/books/${encodeURIComponent(id)}/search?q=${encodeURIComponent(q)}`,
 };
+const SOURCE_MATCHES_KEY = 'matches';
 const SOURCE_LIST_KEY = 'books';
 const SOURCE_READY = 'ready';
 
@@ -2026,6 +2033,27 @@ function parseSourceTranscript(transcript) {
     }
   }
   return segments.filter((seg) => seg.text);
+}
+
+// One search match in the internal shape: { index, start, speaker, text }.
+// start is seconds: start_time when it is a number, otherwise read from the
+// "12:34" timestamp.
+function adaptSourceMatch(raw) {
+  if (!raw || typeof raw !== 'object' || typeof raw.text !== 'string' || !raw.text.trim()) return null;
+  let start = sourceSeconds(raw.start_time);
+  if (start === null && typeof raw.start_time === 'string' && raw.start_time.trim() !== '' && Number.isFinite(Number(raw.start_time))) {
+    start = Math.max(0, Number(raw.start_time));
+  }
+  if (start === null && typeof raw.timestamp === 'string') {
+    const m = /^\[?(\d{1,3}(?::\d{2}){1,2})\]?$/.exec(raw.timestamp.trim());
+    if (m) start = clockToSeconds(m[1]);
+  }
+  return {
+    index: Number.isInteger(raw.segment_index) && raw.segment_index >= 0 ? raw.segment_index : null,
+    start,
+    speaker: sourceText(raw.speaker, 100) || null,
+    text: raw.text.replace(/\u0000/g, '').trim().slice(0, SOURCE_MAX_HIT_CHARS),
+  };
 }
 
 // One item from the source in the internal shape:
@@ -2137,6 +2165,23 @@ async function listSourceItems() {
     .map(({ status, ...item }) => item);
 }
 
+// Search inside one item, done by the source itself. Never cached.
+async function searchSourceItem(id, q) {
+  let raw;
+  try {
+    raw = await sourceGet(SOURCE_PATHS.search(id, q));
+  } catch (err) {
+    if (err instanceof SourceError && err.kind === 'missing') {
+      throw new SourceError('missing', 'This item is no longer in the source.');
+    }
+    throw err;
+  }
+  const rows = raw && Array.isArray(raw[SOURCE_MATCHES_KEY]) ? raw[SOURCE_MATCHES_KEY] : null;
+  if (!rows) throw new SourceError('unreadable', 'The source sent an answer this app could not read.');
+  const hits = rows.map(adaptSourceMatch).filter(Boolean);
+  return { hits: hits.slice(0, SOURCE_MAX_HITS), more: hits.length > SOURCE_MAX_HITS };
+}
+
 // With no SOURCE_URL none of these routes exist.
 const requireSource = (req, res, next) => {
   if (!SOURCE_ON) return res.status(404).json({ error: 'Not found' });
@@ -2191,6 +2236,39 @@ app.get('/api/sources/:id/meta', async (req, res) => {
   const item = await getSourceItem(rows[0].source_item_id);
   res.set('Cache-Control', 'no-store');
   res.json(sourceMeta(item));
+});
+
+async function sourceItemIdOf(bubbleId) {
+  const id = requireUuid(bubbleId, 'Source bubble id');
+  const { rows } = await pool.query('SELECT source_item_id FROM source_bubbles WHERE id = $1', [id]);
+  if (rows.length === 0) throw new HttpError(404, 'Source bubble not found.');
+  return rows[0].source_item_id;
+}
+
+// The summary, for the medium size. No transcript text.
+app.get('/api/sources/:id/summary', async (req, res) => {
+  const item = await getSourceItem(await sourceItemIdOf(req.params.id));
+  res.set('Cache-Control', 'no-store');
+  res.json({ ...sourceMeta(item), summary: item.summary });
+});
+
+// The whole transcript, for the large size: from the ten-minute memory or
+// live from the source. Never from the database, because it is never there.
+app.get('/api/sources/:id/transcript', async (req, res) => {
+  const item = await getSourceItem(await sourceItemIdOf(req.params.id));
+  res.set('Cache-Control', 'no-store');
+  res.json({ ...sourceMeta(item), summary: item.summary, segments: item.segments });
+});
+
+// Search inside this item. The source does the searching.
+app.get('/api/sources/:id/search', async (req, res) => {
+  const itemId = await sourceItemIdOf(req.params.id);
+  const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  if (q.length < 2) throw new HttpError(400, 'Type at least 2 characters to search.');
+  if (q.length > 200) throw new HttpError(400, 'The search text is too long (max 200 characters).');
+  const found = await searchSourceItem(itemId, q);
+  res.set('Cache-Control', 'no-store');
+  res.json({ q, ...found });
 });
 
 // Partial update: x, y, node_id, context_mode.

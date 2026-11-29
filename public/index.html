@@ -618,6 +618,40 @@
     .source-meta button { flex: none; height: 20px; padding: 0 6px; font-size: 11px; margin-left: auto; }
     .source-meta .inline-status { font-size: 11px; }
     .source-meta .spin { width: 10px; height: 10px; }
+    /* The size control: collapsed, medium, large. */
+    .source-size { flex: none; margin-left: auto; display: inline-flex; border: 1px solid var(--border); border-radius: 5px; overflow: hidden; }
+    .source-size button { width: 20px; height: 18px; padding: 0; border: 0; border-radius: 0; font-size: 10px; font-weight: 600; color: var(--muted); background: transparent; }
+    .source-size button.on { background: var(--primary-bg); color: var(--text); }
+    /* Medium and large: the part you read and search in. Text here can be
+       selected, and pressing here never drags the bubble. */
+    .source-body { display: flex; flex-direction: column; gap: 8px; padding: 0 10px 10px; min-height: 0; cursor: auto; user-select: text; -webkit-user-select: text; font-size: 12.5px; line-height: 1.45; }
+    .source-body .label { font-size: 10px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); }
+    .source-body .state { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
+    .source-body .state.bad { color: var(--error); overflow-wrap: anywhere; }
+    .source-body .state button { flex: none; margin-left: auto; height: 22px; padding: 0 8px; font-size: 11px; }
+    .source-body .inline-status { font-size: 12px; }
+    .source-summary { max-height: 150px; overflow-y: auto; overscroll-behavior: contain; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-soft); }
+    .source-search { display: flex; align-items: center; gap: 6px; }
+    .source-search input {
+      flex: 1; min-width: 0; height: 26px; padding: 0 8px;
+      font: inherit; font-size: 12.5px; color: var(--text);
+      background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+    }
+    .source-search input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+    .source-search .count { flex: none; font-size: 11px; color: var(--muted); white-space: nowrap; }
+    .source-search button { flex: none; width: 24px; height: 24px; padding: 0; font-size: 12px; }
+    .source-hits { max-height: 230px; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 2px; }
+    .source-hit { display: flex; align-items: flex-start; gap: 8px; width: 100%; height: auto; padding: 5px 6px; text-align: left; border: 0; border-radius: 6px; background: transparent; font: inherit; font-size: 12.5px; line-height: 1.4; color: var(--text); white-space: normal; }
+    .source-hit:hover { background: var(--panel-3); }
+    .source-hit .tx { min-width: 0; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+    .source-body .t { flex: none; min-width: 44px; font-size: 11px; font-variant-numeric: tabular-nums; color: var(--muted); padding-top: 1px; }
+    .source-body .who { font-weight: 600; margin-right: 4px; }
+    .source-transcript { position: relative; height: 420px; overflow-y: auto; overscroll-behavior: contain; border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; background: var(--bg); }
+    .source-transcript .seg { display: flex; align-items: flex-start; gap: 8px; padding: 3px 0; }
+    .source-transcript .seg .tx { min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+    .source-transcript .seg.flash { background: color-mix(in srgb, var(--accent) 16%, transparent); border-radius: 4px; }
+    .source-body mark { background: color-mix(in srgb, var(--accent) 35%, transparent); color: inherit; border-radius: 3px; padding: 0 1px; }
+    .source-body mark.cur { background: color-mix(in srgb, var(--accent) 75%, transparent); outline: 1px solid var(--accent); }
     .file-icon {
       flex: none;
       min-width: 34px;
@@ -1236,6 +1270,9 @@
     const FILE_W = 220;        // width of a file bubble
     const FILE_H = 200;        // its height before it has been measured
     const SOURCE_H = 96;       // a collapsed source bubble before it has been measured
+    const SOURCE_SIZES = ['collapsed', 'medium', 'large'];
+    const SOURCE_W = { collapsed: FILE_W, medium: 340, large: 520 };
+    const SOURCE_SIZES_KEY = 'canvas-chat-tree:source-sizes'; // { bubble id: 'medium' | 'large' }, in this browser only
     const MAX_FILE_BYTES = 10 * 1024 * 1024;          // same hard limit as the server
     const STORAGE_WARN_BYTES = 200 * 1024 * 1024;     // warn when one canvas stores more than this
     const FILE_TEXT_LIMIT = 200000;                   // most characters of a file's text shown in the reader
@@ -2361,39 +2398,242 @@
     };
     const sourceLine = (meta) => [meta.date ? shortDate(meta.date) : '', sourceLength(meta)].filter(Boolean).join(' · ');
 
-    // Date and length are not stored with the bubble: they are asked for when
-    // the bubble appears and kept for the rest of the session. A failed ask is
-    // forgotten, so Retry asks again.
-    const sourceMetaCache = new Map();
-    function loadSourceMeta(id) {
-      if (!sourceMetaCache.has(id)) {
-        const request = api(`/api/sources/${id}/meta`);
-        request.catch(() => sourceMetaCache.delete(id));
-        sourceMetaCache.set(id, request);
-      }
-      return sourceMetaCache.get(id);
+    // Nothing from the source is stored with the bubble. Details ('meta'),
+    // the summary and the transcript are asked for when a bubble needs them
+    // and kept in the page for ten minutes at most. A failed ask is forgotten
+    // at once, so Retry asks again.
+    const SOURCE_KEEP_MS = 10 * 60 * 1000;
+    const sourceLoads = new Map(); // 'kind:bubble id' -> { at, request }
+    function loadSource(kind, id) {
+      const key = kind + ':' + id;
+      const kept = sourceLoads.get(key);
+      if (kept && Date.now() - kept.at < SOURCE_KEEP_MS) return kept.request;
+      const request = api(`/api/sources/${id}/${kind}`);
+      request.catch(() => { if (sourceLoads.get(key) && sourceLoads.get(key).request === request) sourceLoads.delete(key); });
+      sourceLoads.set(key, { at: Date.now(), request });
+      return request;
     }
-    function useSourceMeta(id) {
+    const forgetSource = (id) => { for (const kind of ['meta', 'summary', 'transcript']) sourceLoads.delete(kind + ':' + id); };
+    function useSourceLoad(kind, id) {
       const [attempt, setAttempt] = useState(0);
       const [state, setState] = useState({ status: 'loading', data: null, error: null, since: Date.now() });
       useEffect(() => {
         let current = true;
         setState({ status: 'loading', data: null, error: null, since: Date.now() });
-        loadSourceMeta(id).then(
+        loadSource(kind, id).then(
           (data) => { if (current) setState({ status: 'ready', data, error: null }); },
           (err) => { if (current) setState({ status: 'error', data: null, error: err.message }); });
         return () => { current = false; };
-      }, [id, attempt]);
+      }, [kind, id, attempt]);
       return { ...state, retry: () => setAttempt((a) => a + 1) };
+    }
+
+    // Text with every occurrence of needle (lower case) marked.
+    function markText(text, needle) {
+      if (!needle) return text;
+      const parts = [];
+      const lower = text.toLowerCase();
+      let from = 0;
+      for (let at = lower.indexOf(needle); at !== -1; at = lower.indexOf(needle, from)) {
+        if (at > from) parts.push(text.slice(from, at));
+        parts.push(html`<mark>${text.slice(at, at + needle.length)}</mark>`);
+        from = at + needle.length;
+      }
+      if (parts.length === 0) return text;
+      parts.push(text.slice(from));
+      return parts;
+    }
+
+    // A value that follows `value` after it has stopped changing for `ms`.
+    function useSettled(value, ms) {
+      const [settled, setSettled] = useState(value);
+      useEffect(() => {
+        const t = setTimeout(() => setSettled(value), ms);
+        return () => clearTimeout(t);
+      }, [value, ms]);
+      return settled;
+    }
+
+    // Medium size: the summary, and a search inside this item. The source
+    // does the searching; choosing a hit opens the transcript at that place.
+    function SourceMedium({ id, q, setQ, onOpenHit }) {
+      const sum = useSourceLoad('summary', id);
+      const term = useSettled(q.trim(), 350);
+      const [found, setFound] = useState({ status: 'idle', hits: [], more: false, error: null, forQ: '' });
+      const [attempt, setAttempt] = useState(0);
+      useEffect(() => {
+        if (term.length < 2) { setFound({ status: 'idle', hits: [], more: false, error: null, forQ: '' }); return undefined; }
+        let current = true;
+        setFound((prev) => ({ ...prev, status: 'loading', error: null, since: Date.now() }));
+        api(`/api/sources/${id}/search?q=${encodeURIComponent(term)}`).then(
+          (data) => { if (current) setFound({ status: 'ready', hits: data.hits, more: data.more, error: null, forQ: data.q }); },
+          (err) => { if (current) setFound({ status: 'error', hits: [], more: false, error: err.message, forQ: term }); });
+        return () => { current = false; };
+      }, [id, term, attempt]);
+
+      let summary;
+      if (sum.status === 'loading') summary = html`<div class="state"><${Spinner} label="Asking the source…" since=${sum.since} /></div>`;
+      else if (sum.status === 'error') summary = html`<div class="state bad" role="alert"><span>${sum.error}</span><button onClick=${sum.retry}>Retry</button></div>`;
+      else if (!sum.data.summary) summary = html`<div class="state">The source has no summary for this item.</div>`;
+      else summary = html`<div class="source-summary scroll">${sum.data.summary}</div>`;
+
+      let results = null;
+      const needle = found.forQ.toLowerCase();
+      if (q.trim().length === 1) results = html`<div class="state">Type at least 2 characters.</div>`;
+      else if (found.status === 'loading' && found.hits.length === 0) results = html`<div class="state"><${Spinner} label="Searching…" since=${found.since} /></div>`;
+      else if (found.status === 'error') results = html`<div class="state bad" role="alert"><span>${found.error}</span><button onClick=${() => setAttempt((a) => a + 1)}>Retry</button></div>`;
+      else if (found.status !== 'idle' && found.hits.length === 0) results = html`<div class="state">Nothing found for “${found.forQ}”.</div>`;
+      else if (found.hits.length > 0) {
+        results = html`
+          <div class="state">${found.hits.length}${found.more ? '+' : ''} ${found.hits.length === 1 ? 'hit' : 'hits'}${found.status === 'loading' ? ' · searching…' : ''} · click one to read it in the transcript</div>
+          <div class="source-hits scroll">
+            ${found.hits.map((hit, i) => html`
+              <button key=${i} class="source-hit" onClick=${() => onOpenHit(hit)} title="Open the transcript here">
+                <span class="t">${hit.start != null ? clock(hit.start) : '–'}</span>
+                <span class="tx">${hit.speaker && html`<span class="who">${hit.speaker}</span>`}${markText(hit.text, needle)}</span>
+              </button>`)}
+          </div>`;
+      }
+
+      return html`
+        <div class="source-body">
+          <div class="label">Summary</div>
+          ${summary}
+          <div class="source-search">
+            <input type="search" placeholder="Search in this transcript…" aria-label="Search in this transcript" value=${q} onInput=${(e) => setQ(e.target.value)}
+              onKeyDown=${(e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); e.currentTarget.blur(); } }} />
+          </div>
+          ${results}
+        </div>`;
+    }
+
+    // Which segment a search hit points at: the one with its number when the
+    // start time agrees, otherwise the one with the same start, otherwise the
+    // first one holding the same words.
+    function segmentOfHit(segments, hit) {
+      const head = hit.text ? hit.text.slice(0, 40) : '';
+      const at = hit.index != null ? segments[hit.index] : null;
+      if (at && (hit.start == null || at.start === hit.start) && (!head || at.text.includes(head))) return hit.index;
+      let i = hit.start != null ? segments.findIndex((seg) => seg.start === hit.start && (!head || seg.text.includes(head))) : -1;
+      if (i === -1 && hit.start != null) i = segments.findIndex((seg) => seg.start === hit.start);
+      if (i === -1 && head) i = segments.findIndex((seg) => seg.text.includes(head));
+      if (i === -1 && at) i = hit.index;
+      return i;
+    }
+
+    const SOURCE_MAX_MARKS = 5000;
+
+    // Large size: the whole transcript, scrolling inside the bubble, with
+    // every hit of the search marked and next / previous to step through them.
+    function SourceLarge({ id, q, setQ, jump, onJumped }) {
+      const doc = useSourceLoad('transcript', id);
+      const boxRef = useRef(null);
+      const settled = useSettled(q.trim().toLowerCase(), 200);
+      const needle = settled.length >= 2 ? settled : '';
+      const [cur, setCur] = useState(0);
+      const curMark = useRef(null);
+      const segments = doc.status === 'ready' ? doc.data.segments : null;
+
+      // Every hit: which segment it is in and its number within the transcript.
+      const hits = useMemo(() => {
+        const list = [];
+        const firstOf = new Map(); // segment number -> number of its first hit
+        if (segments && needle) {
+          for (let i = 0; i < segments.length && list.length < SOURCE_MAX_MARKS; i++) {
+            const lower = segments[i].text.toLowerCase();
+            for (let at = lower.indexOf(needle); at !== -1; at = lower.indexOf(needle, at + needle.length)) {
+              if (!firstOf.has(i)) firstOf.set(i, list.length);
+              list.push(i);
+            }
+          }
+        }
+        return { list, firstOf };
+      }, [segments, needle]);
+
+      useEffect(() => { setCur(0); }, [needle]);
+
+      const scrollTo = (el) => {
+        const box = boxRef.current;
+        if (box && el) box.scrollTop = Math.max(0, el.offsetTop - box.clientHeight / 3);
+      };
+      // Show which hit is the current one and keep it in view. This is done
+      // on the page directly, so stepping through the hits of a long
+      // transcript does not draw every line again.
+      useLayoutEffect(() => {
+        if (curMark.current) curMark.current.classList.remove('cur');
+        curMark.current = null;
+        if (hits.list.length === 0 || !boxRef.current) return;
+        const mark = boxRef.current.querySelectorAll('mark')[cur];
+        if (!mark) return;
+        mark.classList.add('cur');
+        curMark.current = mark;
+        scrollTo(mark);
+      }, [cur, hits]);
+
+      // Opened from a hit in the medium size: go to that segment.
+      useLayoutEffect(() => {
+        if (!jump || !segments) return;
+        const target = segmentOfHit(segments, jump);
+        onJumped();
+        if (target < 0) return;
+        if (hits.firstOf.has(target)) setCur(hits.firstOf.get(target));
+        const row = boxRef.current && boxRef.current.querySelector(`[data-seg="${target}"]`);
+        if (!row) return;
+        scrollTo(row);
+        row.classList.add('flash');
+        setTimeout(() => row.classList.remove('flash'), 2500);
+      }, [jump, segments, hits]);
+
+      const total = hits.list.length;
+      const step = (by) => { if (total > 0) setCur((c) => (c + by + total) % total); };
+
+      const rows = useMemo(() => {
+        if (!segments) return null;
+        return segments.map((seg, i) => {
+          const first = hits.firstOf.get(i);
+          const newSpeaker = seg.speaker && (i === 0 || segments[i - 1].speaker !== seg.speaker);
+          return html`
+            <div key=${i} class="seg" data-seg=${i}>
+              <span class="t">${seg.start != null ? clock(seg.start) : ''}</span>
+              <span class="tx">${newSpeaker && html`<span class="who">${seg.speaker}</span>`}${first === undefined ? seg.text : markText(seg.text, needle)}</span>
+            </div>`;
+        });
+      }, [segments, hits, needle]);
+
+      let body;
+      if (doc.status === 'loading') body = html`<div class="state"><${Spinner} label="Fetching the transcript from the source…" since=${doc.since} /></div>`;
+      else if (doc.status === 'error') body = html`<div class="state bad" role="alert"><span>${doc.error}</span><button onClick=${doc.retry}>Retry</button></div>`;
+      else if (segments.length === 0) body = html`<div class="state">The source has no transcript text for this item.</div>`;
+      else body = html`<div class="source-transcript scroll" ref=${boxRef} tabindex="0" aria-label="Transcript">${rows}</div>`;
+
+      const count = !needle ? '' : total === 0 ? 'No hits' : `${cur + 1} of ${total}${total >= SOURCE_MAX_MARKS ? '+' : ''}`;
+      return html`
+        <div class="source-body">
+          <div class="source-search">
+            <input type="search" placeholder="Search in this transcript…" aria-label="Search in this transcript" value=${q} onInput=${(e) => setQ(e.target.value)}
+              onKeyDown=${(e) => {
+                if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); step(e.shiftKey ? -1 : 1); }
+                else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); e.currentTarget.blur(); }
+              }} />
+            <span class="count" aria-live="polite">${count}</span>
+            <button disabled=${total === 0} onClick=${() => step(-1)} title="Previous hit (Shift+Enter)" aria-label="Previous hit">↑</button>
+            <button disabled=${total === 0} onClick=${() => step(1)} title="Next hit (Enter)" aria-label="Next hit">↓</button>
+          </div>
+          ${body}
+        </div>`;
     }
 
     const SourceIcon = ({ big }) => html`<span class=${'file-icon k-source' + (big ? ' big' : '')} aria-hidden="true">SRC</span>`;
 
-    // A source bubble, collapsed: the title, and the date and length as the
-    // source gives them right now. The transcript is not loaded here.
-    function SourceBubble({ source, x, y, isDragging, onPath, save, removal, onHeight, onDragStart, onDragMove, onDragEnd, onAskDelete, onCancelDelete, onDelete, onRetrySave }) {
+    // A source bubble in one of three sizes. Collapsed: the title, and the
+    // date and length as the source gives them right now. Medium adds the
+    // summary and a search; large shows the whole transcript. The transcript
+    // is only fetched when the large size is opened.
+    function SourceBubble({ source, x, y, size, onSize, isDragging, onPath, save, removal, onHeight, onDragStart, onDragMove, onDragEnd, onAskDelete, onCancelDelete, onDelete, onRetrySave }) {
       const ref = useRef(null);
-      const meta = useSourceMeta(source.id);
+      const meta = useSourceLoad('meta', source.id);
+      const [q, setQ] = useState('');        // the search text, shared by the medium and large sizes
+      const [jump, setJump] = useState(null); // a hit chosen in medium, for large to open at
 
       useLayoutEffect(() => {
         const el = ref.current;
@@ -2405,7 +2645,7 @@
       }, [source.id, onHeight]);
 
       const stop = (e) => e.stopPropagation();
-      const inBar = (e) => e.target.closest('.filebub-bar, .source-meta button');
+      const inBar = (e) => e.target.closest('.filebub-bar, .source-meta button, .source-size, .source-body');
 
       let line;
       if (meta.status === 'loading') line = html`<${Spinner} label="Asking the source…" since=${meta.since} />`;
@@ -2433,10 +2673,10 @@
       const title = meta.status === 'ready' ? meta.data.title : source.title;
       return html`
         <div
-          class=${'filebub source' + (isDragging ? ' dragging' : '') + (onPath ? ' onpath' : '') + (meta.status === 'error' ? ' bad' : '')}
+          class=${'filebub source size-' + size + (isDragging ? ' dragging' : '') + (onPath ? ' onpath' : '') + (meta.status === 'error' ? ' bad' : '')}
           ref=${ref}
           data-source=${source.id}
-          style=${{ left: x + 'px', top: y + 'px' }}
+          style=${{ left: x + 'px', top: y + 'px', width: SOURCE_W[size] + 'px' }}
           onPointerDown=${(e) => { if (!inBar(e)) onDragStart(e, source); }}
           onPointerMove=${onDragMove}
           onPointerUp=${onDragEnd}
@@ -2445,8 +2685,14 @@
           <div class="filebub-head">
             <${SourceIcon} />
             <span class="filebub-name" title=${title}>${title}</span>
+            <span class="source-size" role="group" aria-label="Bubble size" onPointerDown=${stop}>
+              ${[['collapsed', 'S', 'Collapsed: title, date and length'], ['medium', 'M', 'Medium: summary and search'], ['large', 'L', 'Large: the full transcript']].map(([value, letter, hint]) => html`
+                <button key=${value} class=${size === value ? 'on' : ''} aria-pressed=${size === value} title=${hint} aria-label=${hint} onClick=${() => onSize(source.id, value)}>${letter}</button>`)}
+            </span>
           </div>
           <div class="source-meta" onPointerDown=${(e) => { if (e.target.closest('button')) stop(e); }}>${line}</div>
+          ${size === 'medium' && html`<${SourceMedium} id=${source.id} q=${q} setQ=${setQ} onOpenHit=${(hit) => { setJump(hit); onSize(source.id, 'large'); }} />`}
+          ${size === 'large' && html`<${SourceLarge} id=${source.id} q=${q} setQ=${setQ} jump=${jump} onJumped=${() => setJump(null)} />`}
           <div class="filebub-bar" onPointerDown=${stop}>${bar}</div>
         </div>`;
     }
@@ -3176,6 +3422,24 @@
       const [searchOpen, setSearchOpen] = useState(false);
       const [sourceOn, setSourceOn] = useState(false);            // whether the server has a source configured
       const [sourcePickerOpen, setSourcePickerOpen] = useState(false);
+      // The size of each source bubble, remembered in this browser. A bubble
+      // that is not listed is collapsed.
+      const [sourceSizes, setSourceSizes] = useState(() => {
+        try {
+          const saved = JSON.parse(localStorage.getItem(SOURCE_SIZES_KEY) || '{}');
+          return saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
+        } catch { return {}; }
+      });
+      const storeSourceSizes = (sizes) => { try { localStorage.setItem(SOURCE_SIZES_KEY, JSON.stringify(sizes)); } catch { /* still changes, just not remembered */ } };
+      const sizeOfSource = (id) => (SOURCE_SIZES.includes(sourceSizes[id]) ? sourceSizes[id] : 'collapsed');
+      const setSourceSize = useCallback((id, size) => {
+        setSourceSizes((sizes) => {
+          const next = { ...sizes };
+          if (size === 'collapsed') delete next[id]; else next[id] = size;
+          storeSourceSizes(next);
+          return next;
+        });
+      }, []);
       useEffect(() => {
         api('/api/health').then((h) => setSourceOn(Boolean(h && h.source)), () => { /* no source button; nothing else depends on this */ });
       }, []);
@@ -3336,9 +3600,9 @@
           .filter((f) => !(f.node_id && hidden.has(f.node_id)))
           .map((f) => ({ ...stickyPosition(f, byId), w: FILE_W, h: stickyHeights[f.id] || FILE_H }))
           .concat(doc.links.filter((l) => !(l.node_id && hidden.has(l.node_id))).map((l) => ({ ...stickyPosition(l, byId), w: FILE_W, h: stickyHeights[l.id] || FILE_H })))
-          .concat(doc.sources.filter((b) => !(b.node_id && hidden.has(b.node_id))).map((b) => ({ ...stickyPosition(b, byId), w: FILE_W, h: stickyHeights[b.id] || SOURCE_H })));
+          .concat(doc.sources.filter((b) => !(b.node_id && hidden.has(b.node_id))).map((b) => ({ ...stickyPosition(b, byId), w: SOURCE_W[sizeOfSource(b.id)], h: stickyHeights[b.id] || SOURCE_H })));
         setView(fitView(shown, heights, rect.width, rect.height, [...stickyRects, ...fileRects]));
-      }, [doc.nodes, doc.stickies, doc.files, doc.links, doc.sources, heights, stickyHeights, collapsed]);
+      }, [doc.nodes, doc.stickies, doc.files, doc.links, doc.sources, heights, stickyHeights, collapsed, sourceSizes]);
 
       // Fit once after a canvas loads, as soon as every card has been measured.
       useEffect(() => {
@@ -3941,7 +4205,7 @@
           .filter((f) => !(f.node_id && hidden.has(f.node_id)))
           .map((f) => ({ ...stickyPosition(f, movedById), w: FILE_W, h: stickyHeights[f.id] || FILE_H }))
           .concat(doc.links.filter((l) => !(l.node_id && hidden.has(l.node_id))).map((l) => ({ ...stickyPosition(l, movedById), w: FILE_W, h: stickyHeights[l.id] || FILE_H })))
-          .concat(doc.sources.filter((b) => !(b.node_id && hidden.has(b.node_id))).map((b) => ({ ...stickyPosition(b, movedById), w: FILE_W, h: stickyHeights[b.id] || SOURCE_H })));
+          .concat(doc.sources.filter((b) => !(b.node_id && hidden.has(b.node_id))).map((b) => ({ ...stickyPosition(b, movedById), w: SOURCE_W[sizeOfSource(b.id)], h: stickyHeights[b.id] || SOURCE_H })));
         return fitView(moved.filter((n) => !hidden.has(n.id)), heights, rect.width, rect.height, [...stickyRects, ...fileRects]);
       };
 
@@ -4625,7 +4889,7 @@
             body: JSON.stringify({ source_item_id: item.id, x: pos.x, y: pos.y, node_id: pos.nodeId }),
           });
           const { meta, ...bubble } = made;
-          if (meta) sourceMetaCache.set(bubble.id, Promise.resolve(meta));
+          if (meta) sourceLoads.set('meta:' + bubble.id, { at: Date.now(), request: Promise.resolve(meta) });
           setDoc((d) => (d.canvas && d.canvas.id === canvasId ? { ...d, sources: [...d.sources, bubble] } : d));
           setCapture(null);
         } catch (err) {
@@ -4642,7 +4906,8 @@
         try {
           await api('/api/sources/' + id, { method: 'DELETE' });
           setDoc((d) => ({ ...d, sources: d.sources.filter((b) => b.id !== id) }));
-          sourceMetaCache.delete(id);
+          forgetSource(id);
+          setSourceSizes((sizes) => { if (!(id in sizes)) return sizes; const next = { ...sizes }; delete next[id]; storeSourceSizes(next); return next; });
           setSaveState(id, null);
           delete saveQueue.current[id];
           cancelDeleteSticky(id);
@@ -4763,14 +5028,14 @@
         ...placedStickies.map(({ st, x, y }) => ({ key: st.id, x, y, w: STICKY_W, h: stickyHeights[st.id] || 120, fill: STICKY_LINE[st.color] || STICKY_LINE.yellow, opacity: 0.75 })),
         ...placedFiles.map(({ f, x, y }) => ({ key: f.id, x, y, w: FILE_W, h: stickyHeights[f.id] || FILE_H, fill: 'var(--muted)', opacity: 0.75 })),
         ...placedLinks.map(({ l, x, y }) => ({ key: l.id, x, y, w: FILE_W, h: stickyHeights[l.id] || FILE_H, fill: 'var(--file-link)', opacity: 0.75 })),
-        ...placedSources.map(({ b, x, y }) => ({ key: b.id, x, y, w: FILE_W, h: stickyHeights[b.id] || SOURCE_H, fill: 'var(--file-source)', opacity: 0.75 })),
+        ...placedSources.map(({ b, x, y }) => ({ key: b.id, x, y, w: SOURCE_W[sizeOfSource(b.id)], h: stickyHeights[b.id] || SOURCE_H, fill: 'var(--file-source)', opacity: 0.75 })),
       ];
       // Attached files: the same short dashed connector as attached stickies.
-      for (const { f, x, y } of [...placedFiles, ...placedLinks.map((p) => ({ f: p.l, x: p.x, y: p.y })), ...placedSources.map((p) => ({ f: p.b, x: p.x, y: p.y }))]) {
+      for (const { f, x, y, w } of [...placedFiles, ...placedLinks.map((p) => ({ f: p.l, x: p.x, y: p.y })), ...placedSources.map((p) => ({ f: p.b, x: p.x, y: p.y, w: SOURCE_W[sizeOfSource(p.b.id)] }))]) {
         const node = f.node_id ? byId.get(f.node_id) : null;
         if (!node || heights[node.id] === undefined) continue;
         const cardRect = { x: node.x, y: node.y, w: CARD_W, h: heights[node.id] };
-        const fileRect = { x, y, w: FILE_W, h: stickyHeights[f.id] || FILE_H };
+        const fileRect = { x, y, w: w || FILE_W, h: stickyHeights[f.id] || FILE_H };
         if (rectsOverlap(cardRect, fileRect)) continue;
         const a = borderPoint(cardRect, fileRect.x + fileRect.w / 2, fileRect.y + fileRect.h / 2);
         const b = borderPoint(fileRect, cardRect.x + cardRect.w / 2, cardRect.y + cardRect.h / 2);
@@ -5209,6 +5474,8 @@
                 source=${b}
                 x=${x}
                 y=${y}
+                size=${sizeOfSource(b.id)}
+                onSize=${setSourceSize}
                 isDragging=${draggingFile === b.id}
                 onPath=${!!b.node_id && activePath.has(b.node_id)}
                 save=${stickySaves[b.id]}

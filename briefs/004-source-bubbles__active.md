@@ -55,8 +55,8 @@ Verify: with no SOURCE_URL there is no "+ Source" button and /api/source/items a
 ### Unit 2 — Three sizes
 - A size control on the bubble: collapsed, medium, large. The size is remembered per bubble in the browser.
 - Medium: the summary, plus a search box that searches inside this transcript and lists the hits with their timestamps.
-- Large: the full transcript, scrollable inside the bubble, with timestamps and speakers, and the same search box highlighting every hit, with a count and next/previous. Choosing a hit in medium opens large at that place.
-- API: `GET /api/sources/:id/transcript` (summary and segments, from the cache or live) and `GET /api/sources/:id/search?q=` (passed to the source's search inside that item; hits with timestamps).
+- Large: the full transcript, scrollable inside the bubble, with timestamps and speakers, and the same search box highlighting every hit, with a count and next/previous. Medium asks the source for its hits; large marks every place the typed text occurs in the transcript it has loaded. Choosing a hit in medium opens large at that place.
+- API: `GET /api/sources/:id/summary` (for medium, no transcript text), `GET /api/sources/:id/transcript` (summary and segments, from the cache or live) and `GET /api/sources/:id/search?q=` (passed to the source's search inside that item; hits with timestamps).
 - Scrolling inside a bubble scrolls the transcript, not the canvas. The other sizes never load the transcript until they are opened.
 Verify: switch between the three sizes; medium shows the summary and finds a phrase with timestamps; large scrolls the whole transcript and highlights hits; reload keeps the size; the canvas payload still contains no transcript text.
 
