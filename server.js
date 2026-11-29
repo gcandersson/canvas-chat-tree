@@ -21,6 +21,34 @@ const APP_PASSWORD = process.env.APP_PASSWORD || '';
 const ASK_MODEL = process.env.ASK_MODEL || 'claude-sonnet-5-5';
 const DATABASE_URL = process.env.DATABASE_URL || '';
 
+// The source: an external app that serves transcripts over a small read-only
+// API. Optional. The token is only ever sent from here to the source; it is
+// never put in a response, an error message or a log line.
+const SOURCE_TOKEN = process.env.SOURCE_TOKEN || '';
+const SOURCE_BASE = readSourceBase(process.env.SOURCE_URL);
+const SOURCE_ON = SOURCE_BASE !== null;
+const SOURCE_TIMEOUT_MS = 15000;
+const SOURCE_MAX_BYTES = 5 * 1024 * 1024;
+const SOURCE_MAX_ID_CHARS = 200;
+const SOURCE_MAX_TITLE_CHARS = 300;
+const SOURCE_LIST_LIMIT = 100;
+const SOURCE_CACHE_MS = 10 * 60 * 1000;         // a fetched transcript is kept in memory this long, nowhere else
+const SOURCE_CACHE_MAX_CHARS = 30 * 1000 * 1000; // across all cached transcripts; the oldest go first
+
+function readSourceBase(value) {
+  const raw = (value || '').trim();
+  if (!raw) return null;
+  let url;
+  try { url = new URL(raw); } catch { url = null; }
+  if (!url || (url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password) {
+    console.warn('[source] SOURCE_URL is not a plain http or https address; the source is switched off.');
+    return null;
+  }
+  url.search = '';
+  url.hash = '';
+  return url.href.replace(/\/+$/, '');
+}
+
 const MAX_TOKENS = 8192;
 const MAX_PROMPT_CHARS = 20000;
 const MAX_STICKY_CHARS = 10000;
@@ -206,6 +234,24 @@ const SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS links_canvas_id_idx ON links(canvas_id);
   CREATE INDEX IF NOT EXISTS links_node_id_idx ON links(node_id);
 
+  -- Source bubbles point to one item in the source. Only the item's id and
+  -- title are kept here: the transcript is never written to the database.
+  CREATE TABLE IF NOT EXISTS source_bubbles (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    canvas_id uuid NOT NULL REFERENCES canvases(id) ON DELETE CASCADE,
+    source_item_id text NOT NULL,
+    title text NOT NULL,
+    x real NOT NULL DEFAULT 0,
+    y real NOT NULL DEFAULT 0,
+    node_id uuid NULL REFERENCES nodes(id) ON DELETE SET NULL,
+    context_mode text NOT NULL DEFAULT 'off',
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+  );
+
+  CREATE INDEX IF NOT EXISTS source_bubbles_canvas_id_idx ON source_bubbles(canvas_id);
+  CREATE INDEX IF NOT EXISTS source_bubbles_node_id_idx ON source_bubbles(node_id);
+
   -- Folders group canvases in the sidebar. A canvas with folder_id null is
   -- "Unfiled". Removing a folder never removes canvases: they become unfiled.
   CREATE TABLE IF NOT EXISTS folders (
@@ -254,7 +300,7 @@ async function ensureSchema(attempt = 1) {
     );
 
     schemaReady = true;
-    console.log('[db] schema ready (canvases, nodes, stickies, files, links, folders).');
+    console.log('[db] schema ready (canvases, nodes, stickies, files, links, folders, source_bubbles).');
     backfillPdfText();
   } catch (err) {
     const delayMs = Math.min(30000, 1000 * 2 ** Math.min(attempt, 5));
@@ -757,7 +803,7 @@ app.use(express.json({ limit: '1mb' }));
 
 // Health stays open (registered before the auth middleware).
 app.get('/api/health', async (req, res) => {
-  res.json({ ok: true, db: await dbIsUp(), model: ASK_MODEL });
+  res.json({ ok: true, db: await dbIsUp(), model: ASK_MODEL, source: SOURCE_ON });
 });
 
 // HTTP Basic Auth on everything else when APP_PASSWORD is set.
@@ -792,6 +838,10 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 // What the page gets for a link: everything except the page text.
 const LINK_COLUMNS = 'id, canvas_id, url, title, status, error, x, y, node_id, context_mode, fetched_at, created_at, updated_at, COALESCE(char_length(text_content), 0) AS text_chars';
+
+// A source bubble's whole row. There is nothing more to leave out: the
+// transcript is never stored.
+const SOURCE_COLUMNS = 'id, canvas_id, source_item_id, title, x, y, node_id, context_mode, created_at, updated_at';
 
 // What the page gets for a file: everything except the bytes and the extracted text.
 const FILE_COLUMNS = 'id, canvas_id, name, mime, size, status, error, x, y, node_id, context_mode, created_at, updated_at';
@@ -867,14 +917,18 @@ app.get('/api/canvases/:id', async (req, res) => {
   const id = requireUuid(req.params.id, 'Canvas id');
   const canvas = await pool.query('SELECT id, title, created_at, instructions, folder_id FROM canvases WHERE id = $1', [id]);
   if (canvas.rowCount === 0) throw new HttpError(404, 'Canvas not found.');
-  const [nodes, stickies, files, links] = await Promise.all([
+  const [nodes, stickies, files, links, sources] = await Promise.all([
     pool.query('SELECT * FROM nodes WHERE canvas_id = $1 ORDER BY created_at ASC, id ASC', [id]),
     pool.query('SELECT * FROM stickies WHERE canvas_id = $1 ORDER BY created_at ASC, id ASC', [id]),
     // Metadata only: never the bytes or the extracted text.
     pool.query(`SELECT ${FILE_COLUMNS} FROM files WHERE canvas_id = $1 ORDER BY created_at ASC, id ASC`, [id]),
     pool.query(`SELECT ${LINK_COLUMNS} FROM links WHERE canvas_id = $1 ORDER BY created_at ASC, id ASC`, [id]),
+    // With no source configured the feature is hidden: no bubbles are sent.
+    SOURCE_ON
+      ? pool.query(`SELECT ${SOURCE_COLUMNS} FROM source_bubbles WHERE canvas_id = $1 ORDER BY created_at ASC, id ASC`, [id])
+      : { rows: [] },
   ]);
-  res.json({ canvas: canvas.rows[0], nodes: nodes.rows, stickies: stickies.rows, files: files.rows, links: links.rows });
+  res.json({ canvas: canvas.rows[0], nodes: nodes.rows, stickies: stickies.rows, files: files.rows, links: links.rows, sources: sources.rows });
 });
 
 // A title or a folder name: a non-empty string, trimmed.
@@ -1852,6 +1906,335 @@ app.delete('/api/links/:id', async (req, res) => {
   res.json({ ok: true, id });
 });
 
+// --- Source ----------------------------------------------------------------
+
+// A failure talking to the source. The message is written here, for the
+// user; the source's own error text is never passed on. kind: unreachable |
+// timeout | refused | missing | error | unreadable.
+class SourceError extends Error {
+  constructor(kind, message) {
+    super(message);
+    this.kind = kind;
+  }
+}
+
+// One GET to the source, answered as parsed JSON. Redirects are never
+// followed: a redirect would carry the token to another address.
+async function sourceGet(pathAndQuery) {
+  const headers = { accept: 'application/json' };
+  if (SOURCE_TOKEN) headers.authorization = `Bearer ${SOURCE_TOKEN}`;
+  let response;
+  try {
+    response = await fetch(`${SOURCE_BASE}${pathAndQuery}`, {
+      method: 'GET',
+      headers,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(SOURCE_TIMEOUT_MS),
+    });
+  } catch (err) {
+    if (err && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+      throw new SourceError('timeout', 'The source did not answer in time.');
+    }
+    throw new SourceError('unreachable', 'The source could not be reached.');
+  }
+
+  const fail = (kind, message) => {
+    if (response.body) response.body.cancel().catch(() => {});
+    return new SourceError(kind, message);
+  };
+  if (response.status >= 300 && response.status < 400) throw fail('error', 'The source answered with a redirect, which is not followed.');
+  if (response.status === 401 || response.status === 403) throw fail('refused', 'The source refused the request. Check SOURCE_TOKEN on the server.');
+  if (response.status === 404) throw fail('missing', 'The source does not have this.');
+  if (!response.ok) throw fail('error', `The source answered with an error (status ${response.status}).`);
+  if (!/json/i.test(response.headers.get('content-type') || '')) throw fail('unreadable', 'The source sent an answer that is not JSON.');
+
+  const chunks = [];
+  let size = 0;
+  try {
+    for await (const chunk of response.body) {
+      size += chunk.length;
+      if (size > SOURCE_MAX_BYTES) {
+        throw new SourceError('error', `The source sent too much at once (max ${SOURCE_MAX_BYTES / 1024 / 1024} MB).`);
+      }
+      chunks.push(chunk);
+    }
+  } catch (err) {
+    if (err instanceof SourceError) throw err;
+    if (err && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+      throw new SourceError('timeout', 'The source did not answer in time.');
+    }
+    throw new SourceError('unreachable', 'The connection to the source broke off.');
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw new SourceError('unreadable', 'The source sent an answer this app could not read.');
+  }
+}
+
+const sourceText = (value, max) => (typeof value === 'string' ? value.replace(/\u0000/g, '').trim().slice(0, max) : '');
+
+function sourceId(value) {
+  const id = typeof value === 'number' && Number.isFinite(value) ? String(value) : value;
+  return typeof id === 'string' && id.length > 0 && id.length <= SOURCE_MAX_ID_CHARS ? id : null;
+}
+
+// A date the source gave, kept only when it really is one.
+function sourceDate(value) {
+  if (typeof value !== 'string' || value.length > 40) return null;
+  return Number.isNaN(Date.parse(value)) ? null : value;
+}
+
+const sourceSeconds = (value) => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null);
+
+// One row of the source's list, reduced to what the picker shows.
+function readSourceListItem(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = sourceId(raw.id);
+  if (!id) return null;
+  return {
+    id,
+    title: sourceText(raw.title, SOURCE_MAX_TITLE_CHARS) || 'Untitled',
+    date: sourceDate(raw.date),
+    duration_seconds: sourceSeconds(raw.duration_seconds),
+  };
+}
+
+// A whole item: details plus the transcript as segments. A source may give
+// the transcript as one string in "text" instead; that becomes one segment
+// with no timestamp.
+function readSourceItem(raw, id) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new SourceError('unreadable', 'The source sent an answer this app could not read.');
+  }
+  let segments = [];
+  if (Array.isArray(raw.segments)) {
+    for (const seg of raw.segments) {
+      if (!seg || typeof seg.text !== 'string') continue;
+      const text = seg.text.replace(/\u0000/g, '').trim();
+      if (!text) continue;
+      segments.push({ start: sourceSeconds(seg.start), speaker: sourceText(seg.speaker, 100) || null, text });
+    }
+  } else if (typeof raw.text === 'string' && raw.text.trim()) {
+    segments = [{ start: null, speaker: null, text: raw.text.replace(/\u0000/g, '').trim() }];
+  }
+  const summary = typeof raw.summary === 'string' ? raw.summary.replace(/\u0000/g, '').trim() : '';
+  return {
+    id,
+    title: sourceText(raw.title, SOURCE_MAX_TITLE_CHARS) || 'Untitled',
+    date: sourceDate(raw.date),
+    duration_seconds: sourceSeconds(raw.duration_seconds),
+    summary: summary || null,
+    segments,
+    chars: segments.reduce((n, seg) => n + seg.text.length, 0),
+  };
+}
+
+// Fetched items, in memory only, for SOURCE_CACHE_MS each. Nothing here is
+// ever written to the database. A Map keeps insertion order, so the first
+// entry is always the oldest.
+const sourceCache = new Map();    // item id -> { at, item, weight }
+const sourceInFlight = new Map(); // item id -> Promise, so parallel asks share one request
+let sourceCacheChars = 0;
+
+function dropFromSourceCache(id) {
+  const entry = sourceCache.get(id);
+  if (!entry) return;
+  sourceCacheChars -= entry.weight;
+  sourceCache.delete(id);
+}
+
+function pruneSourceCache() {
+  const now = Date.now();
+  for (const [id, entry] of sourceCache) {
+    if (now - entry.at >= SOURCE_CACHE_MS) dropFromSourceCache(id);
+  }
+  for (const id of sourceCache.keys()) {
+    if (sourceCacheChars <= SOURCE_CACHE_MAX_CHARS) break;
+    dropFromSourceCache(id);
+  }
+}
+setInterval(pruneSourceCache, 60 * 1000).unref();
+
+// One item with its transcript: from memory when it was fetched in the last
+// ten minutes, otherwise from the source. Failures are never cached.
+async function getSourceItem(id) {
+  const cached = sourceCache.get(id);
+  if (cached && Date.now() - cached.at < SOURCE_CACHE_MS) return cached.item;
+  if (sourceInFlight.has(id)) return sourceInFlight.get(id);
+
+  const request = (async () => {
+    let raw;
+    try {
+      raw = await sourceGet(`/items/${encodeURIComponent(id)}`);
+    } catch (err) {
+      if (err instanceof SourceError && err.kind === 'missing') {
+        throw new SourceError('missing', 'This item is no longer in the source.');
+      }
+      throw err;
+    }
+    const item = readSourceItem(raw, id);
+    dropFromSourceCache(id);
+    const weight = item.chars + (item.summary ? item.summary.length : 0);
+    sourceCache.set(id, { at: Date.now(), item, weight });
+    sourceCacheChars += weight;
+    pruneSourceCache();
+    return item;
+  })();
+  sourceInFlight.set(id, request);
+  try {
+    return await request;
+  } finally {
+    sourceInFlight.delete(id);
+  }
+}
+
+// What a collapsed bubble shows, without the transcript.
+const sourceMeta = (item) => ({
+  title: item.title,
+  date: item.date,
+  duration_seconds: item.duration_seconds,
+  chars: item.chars,
+  has_summary: Boolean(item.summary),
+});
+
+async function listSourceItems() {
+  const raw = await sourceGet(`/items?limit=${SOURCE_LIST_LIMIT}`);
+  const rows = Array.isArray(raw) ? raw : raw && Array.isArray(raw.items) ? raw.items : null;
+  if (!rows) throw new SourceError('unreadable', 'The source sent an answer this app could not read.');
+  return rows.map(readSourceListItem).filter(Boolean).slice(0, SOURCE_LIST_LIMIT);
+}
+
+// Search across the source. Hits are grouped per item, keeping the first
+// passage found in each, so the picker lists every item once.
+async function searchSourceItems(q) {
+  const raw = await sourceGet(`/search?q=${encodeURIComponent(q)}&limit=${SOURCE_LIST_LIMIT}`);
+  const hits = Array.isArray(raw) ? raw : raw && Array.isArray(raw.hits) ? raw.hits : null;
+  if (!hits) throw new SourceError('unreadable', 'The source sent an answer this app could not read.');
+  const byItem = new Map();
+  for (const hit of hits) {
+    if (!hit || typeof hit !== 'object') continue;
+    const id = sourceId(hit.item_id);
+    if (!id) continue;
+    const found = byItem.get(id);
+    if (found) { found.hit_count += 1; continue; }
+    byItem.set(id, {
+      id,
+      title: sourceText(hit.title, SOURCE_MAX_TITLE_CHARS) || 'Untitled',
+      date: sourceDate(hit.date),
+      duration_seconds: null,
+      hit_count: 1,
+      hit_start: sourceSeconds(hit.start),
+      hit_text: sourceText(hit.text, 300) || null,
+    });
+  }
+  return [...byItem.values()].slice(0, SOURCE_LIST_LIMIT);
+}
+
+// With no SOURCE_URL none of these routes exist.
+const requireSource = (req, res, next) => {
+  if (!SOURCE_ON) return res.status(404).json({ error: 'Not found' });
+  next();
+};
+app.use(['/api/source', '/api/sources', '/api/canvases/:id/sources'], requireSource);
+
+// The picker's list. With q (2 characters or more) it searches the source.
+app.get('/api/source/items', async (req, res) => {
+  const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  if (q.length > 200) throw new HttpError(400, 'The search text is too long (max 200 characters).');
+  const searching = q.length >= 2;
+  const items = searching ? await searchSourceItems(q) : await listSourceItems();
+  res.json({ q: searching ? q : '', items });
+});
+
+// Place a source bubble. The server asks the source for the item, so a bubble
+// can only point to something that exists, and takes the title from there.
+app.post('/api/canvases/:id/sources', async (req, res) => {
+  const canvasId = requireUuid(req.params.id, 'Canvas id');
+  const body = req.body || {};
+  const itemId = typeof body.source_item_id === 'string' ? body.source_item_id : '';
+  if (!itemId || itemId.length > SOURCE_MAX_ID_CHARS) {
+    throw new HttpError(400, `source_item_id must be a string of 1 to ${SOURCE_MAX_ID_CHARS} characters.`);
+  }
+  const x = readCoord(body.x, 'x', { required: false });
+  const y = readCoord(body.y, 'y', { required: false });
+  const nodeId = body.node_id === undefined || body.node_id === null ? null : requireUuid(body.node_id, 'node_id');
+
+  const canvas = await pool.query('SELECT id FROM canvases WHERE id = $1', [canvasId]);
+  if (canvas.rowCount === 0) throw new HttpError(404, 'Canvas not found.');
+  if (nodeId) await requireNodeOnCanvas(nodeId, canvasId);
+
+  const item = await getSourceItem(itemId);
+  const { rows } = await pool.query(
+    `INSERT INTO source_bubbles (canvas_id, source_item_id, title, x, y, node_id) VALUES ($1, $2, $3, $4, $5, $6) RETURNING ${SOURCE_COLUMNS}`,
+    [canvasId, itemId, item.title, x, y, nodeId]
+  );
+  res.status(201).json({ ...rows[0], meta: sourceMeta(item) });
+});
+
+app.get('/api/sources/:id', async (req, res) => {
+  const id = requireUuid(req.params.id, 'Source bubble id');
+  const { rows } = await pool.query(`SELECT ${SOURCE_COLUMNS} FROM source_bubbles WHERE id = $1`, [id]);
+  if (rows.length === 0) throw new HttpError(404, 'Source bubble not found.');
+  res.json(rows[0]);
+});
+
+// Title, date and length, fetched live (or from the ten-minute memory).
+app.get('/api/sources/:id/meta', async (req, res) => {
+  const id = requireUuid(req.params.id, 'Source bubble id');
+  const { rows } = await pool.query('SELECT source_item_id FROM source_bubbles WHERE id = $1', [id]);
+  if (rows.length === 0) throw new HttpError(404, 'Source bubble not found.');
+  const item = await getSourceItem(rows[0].source_item_id);
+  res.set('Cache-Control', 'no-store');
+  res.json(sourceMeta(item));
+});
+
+// Partial update: x, y, node_id, context_mode.
+app.patch('/api/sources/:id', async (req, res) => {
+  const id = requireUuid(req.params.id, 'Source bubble id');
+  const body = req.body || {};
+  const existing = await pool.query('SELECT canvas_id, node_id, context_mode FROM source_bubbles WHERE id = $1', [id]);
+  if (existing.rowCount === 0) throw new HttpError(404, 'Source bubble not found.');
+  const current = existing.rows[0];
+
+  const sets = [];
+  const values = [id];
+  const set = (column, value) => { values.push(value); sets.push(`${column} = $${values.length}`); };
+
+  if (body.x !== undefined) set('x', readCoord(body.x, 'x', { required: true }));
+  if (body.y !== undefined) set('y', readCoord(body.y, 'y', { required: true }));
+  let nodeId = current.node_id;
+  if (body.node_id !== undefined) {
+    nodeId = body.node_id === null ? null : requireUuid(body.node_id, 'node_id');
+    if (nodeId) await requireNodeOnCanvas(nodeId, current.canvas_id);
+    set('node_id', nodeId);
+  }
+  if (body.context_mode !== undefined) {
+    if (!CONTEXT_MODES.includes(body.context_mode)) {
+      throw new HttpError(400, `context_mode must be one of: ${CONTEXT_MODES.join(', ')}.`);
+    }
+    if (body.context_mode === 'branch' && !nodeId) throw new HttpError(400, 'context_mode "branch" needs the source bubble to be attached to a node.');
+    set('context_mode', body.context_mode);
+  } else if (current.context_mode === 'branch' && !nodeId) {
+    set('context_mode', 'off'); // detached: there is no branch left to scope to
+  }
+  if (sets.length === 0) throw new HttpError(400, 'Nothing to update.');
+
+  const { rows } = await pool.query(
+    `UPDATE source_bubbles SET ${sets.join(', ')}, updated_at = now() WHERE id = $1 RETURNING ${SOURCE_COLUMNS}`,
+    values
+  );
+  if (rows.length === 0) throw new HttpError(404, 'Source bubble not found.');
+  res.json(rows[0]);
+});
+
+app.delete('/api/sources/:id', async (req, res) => {
+  const id = requireUuid(req.params.id, 'Source bubble id');
+  const { rowCount } = await pool.query('DELETE FROM source_bubbles WHERE id = $1', [id]);
+  if (rowCount === 0) throw new HttpError(404, 'Source bubble not found.');
+  res.json({ ok: true, id });
+});
+
 // --- Search ----------------------------------------------------------------
 
 const SEARCH_MIN_CHARS = 2;
@@ -1937,6 +2320,10 @@ app.use((err, req, res, next) => {
     status = 400;
     message = 'The request body is not valid JSON.';
   }
+  if (err instanceof SourceError) {
+    // The message is ours, never the source's own text, so it is safe to show.
+    return res.status(502).json({ error: err.message, source_error: err.kind });
+  }
   if (status >= 500 && status !== 503) {
     console.error(`[server] ${req.method} ${req.originalUrl} failed:`, err);
     message = 'Server error. Try again.';
@@ -1951,6 +2338,7 @@ app.use((err, req, res, next) => {
 app.listen(PORT, () => {
   console.log(`[server] canvas-chat-tree listening on port ${PORT} (Node ${process.version})`);
   console.log(`[server] basic auth: ${APP_PASSWORD ? 'on' : 'OFF (APP_PASSWORD not set)'}; model: ${ASK_MODEL}`);
+  console.log(`[source] ${SOURCE_ON ? `configured (${new URL(SOURCE_BASE).host}), token ${SOURCE_TOKEN ? 'set' : 'not set'}` : 'not configured; the feature is hidden'}`);
   if (!process.env.ANTHROPIC_API_KEY) {
     console.warn('[server] ANTHROPIC_API_KEY is not set; nodes will fail with an error until it is.');
   }

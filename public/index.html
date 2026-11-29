@@ -102,6 +102,7 @@
       --file-other: #8a8f9c;
       --file-on: #ffffff;
       --file-link: #7a5cd6;
+      --file-source: #1f8a70;
       --file-node: #4262ff;
       --file-note: #b8890a;
     }
@@ -609,6 +610,14 @@
       overflow: hidden;
     }
     .filebub-size { font-size: 11px; color: var(--muted); }
+    /* A source bubble, collapsed: title, then date and length fetched live. */
+    .filebub.source { cursor: grab; }
+    .filebub.source .filebub-head { padding-bottom: 4px; }
+    .source-meta { display: flex; align-items: center; gap: 6px; min-height: 22px; padding: 0 10px 8px; font-size: 11px; color: var(--muted); }
+    .source-meta .bad { color: var(--error); overflow-wrap: anywhere; }
+    .source-meta button { flex: none; height: 20px; padding: 0 6px; font-size: 11px; margin-left: auto; }
+    .source-meta .inline-status { font-size: 11px; }
+    .source-meta .spin { width: 10px; height: 10px; }
     .file-icon {
       flex: none;
       min-width: 34px;
@@ -629,6 +638,7 @@
     .file-icon.k-text { background: var(--file-text); }
     .file-icon.k-word { background: var(--file-word); }
     .file-icon.k-link { background: var(--file-link); }
+    .file-icon.k-source { background: var(--file-source); }
     .file-icon.k-node { background: var(--file-node); }
     .file-icon.k-note { background: var(--file-note); }
     .link-url { margin: 0 0 6px; overflow-wrap: anywhere; }
@@ -1225,6 +1235,7 @@
     const DRAG_THRESHOLD = 5;  // a press that moves less than this many pixels is a click, not a drag
     const FILE_W = 220;        // width of a file bubble
     const FILE_H = 200;        // its height before it has been measured
+    const SOURCE_H = 96;       // a collapsed source bubble before it has been measured
     const MAX_FILE_BYTES = 10 * 1024 * 1024;          // same hard limit as the server
     const STORAGE_WARN_BYTES = 200 * 1024 * 1024;     // warn when one canvas stores more than this
     const FILE_TEXT_LIMIT = 200000;                   // most characters of a file's text shown in the reader
@@ -2326,6 +2337,194 @@
     // The search box: this canvas by default, or every canvas. Results show
     // where the term was found, with the term marked; Enter or a click jumps there.
     const SEARCH_FIELD = { prompt: 'prompt', reply: 'reply', note: 'note', name: 'file name', text: 'text', title: 'title' };
+    // --- Source bubbles ------------------------------------------------------
+
+    // 3725 -> "1:02:05"; 75 -> "1:15". A place in a transcript.
+    const clock = (seconds) => {
+      const t = Math.max(0, Math.floor(seconds));
+      const h = Math.floor(t / 3600);
+      const m = Math.floor((t % 3600) / 60);
+      const sec = String(t % 60).padStart(2, '0');
+      return h ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${m}:${sec}`;
+    };
+    // How long an item is: its duration when the source gives one, otherwise
+    // the size of its transcript.
+    const sourceLength = (meta) => {
+      if (meta.duration_seconds != null) {
+        const mins = Math.round(meta.duration_seconds / 60);
+        if (mins < 1) return `${Math.round(meta.duration_seconds)} s`;
+        if (mins < 60) return `${mins} min`;
+        return `${Math.floor(mins / 60)} h` + (mins % 60 ? ` ${mins % 60} min` : '');
+      }
+      if (meta.chars != null) return `${meta.chars.toLocaleString('en-GB')} characters`;
+      return '';
+    };
+    const sourceLine = (meta) => [meta.date ? shortDate(meta.date) : '', sourceLength(meta)].filter(Boolean).join(' · ');
+
+    // Date and length are not stored with the bubble: they are asked for when
+    // the bubble appears and kept for the rest of the session. A failed ask is
+    // forgotten, so Retry asks again.
+    const sourceMetaCache = new Map();
+    function loadSourceMeta(id) {
+      if (!sourceMetaCache.has(id)) {
+        const request = api(`/api/sources/${id}/meta`);
+        request.catch(() => sourceMetaCache.delete(id));
+        sourceMetaCache.set(id, request);
+      }
+      return sourceMetaCache.get(id);
+    }
+    function useSourceMeta(id) {
+      const [attempt, setAttempt] = useState(0);
+      const [state, setState] = useState({ status: 'loading', data: null, error: null, since: Date.now() });
+      useEffect(() => {
+        let current = true;
+        setState({ status: 'loading', data: null, error: null, since: Date.now() });
+        loadSourceMeta(id).then(
+          (data) => { if (current) setState({ status: 'ready', data, error: null }); },
+          (err) => { if (current) setState({ status: 'error', data: null, error: err.message }); });
+        return () => { current = false; };
+      }, [id, attempt]);
+      return { ...state, retry: () => setAttempt((a) => a + 1) };
+    }
+
+    const SourceIcon = ({ big }) => html`<span class=${'file-icon k-source' + (big ? ' big' : '')} aria-hidden="true">SRC</span>`;
+
+    // A source bubble, collapsed: the title, and the date and length as the
+    // source gives them right now. The transcript is not loaded here.
+    function SourceBubble({ source, x, y, isDragging, onPath, save, removal, onHeight, onDragStart, onDragMove, onDragEnd, onAskDelete, onCancelDelete, onDelete, onRetrySave }) {
+      const ref = useRef(null);
+      const meta = useSourceMeta(source.id);
+
+      useLayoutEffect(() => {
+        const el = ref.current;
+        const report = () => onHeight(source.id, el.offsetHeight);
+        report();
+        const ro = new ResizeObserver(report);
+        ro.observe(el);
+        return () => ro.disconnect();
+      }, [source.id, onHeight]);
+
+      const stop = (e) => e.stopPropagation();
+      const inBar = (e) => e.target.closest('.filebub-bar, .source-meta button');
+
+      let line;
+      if (meta.status === 'loading') line = html`<${Spinner} label="Asking the source…" since=${meta.since} />`;
+      else if (meta.status === 'error') line = html`<span class="bad" role="alert">${meta.error}</span><button onClick=${meta.retry}>Retry</button>`;
+      else line = html`<span>${sourceLine(meta.data) || 'No date or length given'}</span>`;
+
+      let bar;
+      if (removal) {
+        bar = removal.busy
+          ? html`<${Spinner} label="Deleting…" />`
+          : html`
+              <span class=${'state' + (removal.error ? ' bad' : '')} title=${removal.error || ''}>${removal.error ? 'Could not delete.' : 'Remove this bubble?'}</span>
+              <button onClick=${() => onDelete(source.id)}>${removal.error ? 'Retry' : 'Remove'}</button>
+              <button onClick=${() => onCancelDelete(source.id)}>Cancel</button>`;
+      } else {
+        const failedSave = save && save.state === 'failed';
+        bar = html`
+          ${failedSave
+            ? html`<span class="state bad" title=${save.error}>Not saved</span>`
+            : html`<span class="state" title="The transcript stays in the source; this bubble only points to it">From the source</span>`}
+          ${failedSave && html`<button onClick=${() => onRetrySave(source.id)}>Retry</button>`}
+          <button class="x" title="Remove this bubble (the item stays in the source)" aria-label="Remove this source bubble" onClick=${() => onAskDelete(source.id)}>×</button>`;
+      }
+
+      const title = meta.status === 'ready' ? meta.data.title : source.title;
+      return html`
+        <div
+          class=${'filebub source' + (isDragging ? ' dragging' : '') + (onPath ? ' onpath' : '') + (meta.status === 'error' ? ' bad' : '')}
+          ref=${ref}
+          data-source=${source.id}
+          style=${{ left: x + 'px', top: y + 'px' }}
+          onPointerDown=${(e) => { if (!inBar(e)) onDragStart(e, source); }}
+          onPointerMove=${onDragMove}
+          onPointerUp=${onDragEnd}
+          onPointerCancel=${onDragEnd}
+        >
+          <div class="filebub-head">
+            <${SourceIcon} />
+            <span class="filebub-name" title=${title}>${title}</span>
+          </div>
+          <div class="source-meta" onPointerDown=${(e) => { if (e.target.closest('button')) stop(e); }}>${line}</div>
+          <div class="filebub-bar" onPointerDown=${stop}>${bar}</div>
+        </div>`;
+    }
+
+    // The list of items in the source, with a search box. Choosing one places
+    // a source bubble on the canvas.
+    function SourcePicker({ onPick, onClose }) {
+      const [q, setQ] = useState('');
+      const [state, setState] = useState({ status: 'loading', items: [], error: null, forQ: '', since: Date.now() });
+      const [active, setActive] = useState(0);
+      const [attempt, setAttempt] = useState(0);
+      const inputRef = useRef(null);
+      const listRef = useRef(null);
+      const term = q.trim().length >= 2 ? q.trim() : '';
+
+      useEffect(() => { inputRef.current.focus(); }, []);
+      useEffect(() => {
+        let current = true;
+        setState((prev) => ({ ...prev, status: 'loading', error: null, since: Date.now() }));
+        const timer = setTimeout(() => {
+          api('/api/source/items' + (term ? `?q=${encodeURIComponent(term)}` : '')).then(
+            (data) => { if (current) { setState({ status: 'ready', items: data.items, error: null, forQ: data.q }); setActive(0); } },
+            (err) => { if (current) setState({ status: 'error', items: [], error: err.message, forQ: term }); });
+        }, term ? 300 : 0);
+        return () => { current = false; clearTimeout(timer); };
+      }, [term, attempt]);
+
+      useEffect(() => {
+        const el = listRef.current && listRef.current.children[active];
+        if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest' });
+      }, [active]);
+
+      const onKeyDown = (e) => {
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onClose(); }
+        else if (e.key === 'ArrowDown') { e.preventDefault(); setActive((a) => Math.min(state.items.length - 1, a + 1)); }
+        else if (e.key === 'ArrowUp') { e.preventDefault(); setActive((a) => Math.max(0, a - 1)); }
+        else if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); if (state.status === 'ready' && state.items[active]) onPick(state.items[active]); }
+      };
+
+      let body;
+      if (state.status === 'error') body = html`<div class="search-state bad" role="alert"><span class="clip">${state.error}</span><button onClick=${() => setAttempt((a) => a + 1)}>Retry</button></div>`;
+      else if (state.status === 'loading' && state.items.length === 0) body = html`<div class="search-state"><${Spinner} label=${term ? 'Searching the source…' : 'Asking the source for its items…'} since=${state.since} /></div>`;
+      else if (state.items.length === 0) body = html`<div class="search-state">${state.forQ ? `Nothing in the source matches “${state.forQ}”.` : 'The source has no items yet.'}</div>`;
+      else {
+        body = html`
+          <div class="search-list scroll" ref=${listRef} role="listbox">
+            ${state.items.map((item, i) => html`
+              <button key=${item.id} class=${'search-item' + (i === active ? ' on' : '')} role="option" aria-selected=${i === active} onMouseMove=${() => setActive(i)} onClick=${() => onPick(item)}>
+                <${SourceIcon} />
+                <span class="body">
+                  <div class="label">${item.title}<span class="where">${[sourceLine(item), item.hit_count > 1 ? `${item.hit_count} hits` : ''].filter(Boolean).join(' · ')}</span></div>
+                  ${item.hit_text && html`<div class="snip">${item.hit_start != null ? `${clock(item.hit_start)}  ` : ''}${item.hit_text}</div>`}
+                </span>
+              </button>`)}
+          </div>`;
+      }
+
+      return html`
+        <div class="search-veil" onPointerDown=${(e) => { if (e.target === e.currentTarget) onClose(); }}>
+          <div class="search" role="dialog" aria-label="Add from the source" onKeyDown=${onKeyDown}>
+            <div class="search-top">
+              <input
+                ref=${inputRef}
+                type="search"
+                placeholder="Search the source…"
+                aria-label="Search the source"
+                value=${q}
+                onInput=${(e) => setQ(e.target.value)}
+              />
+            </div>
+            ${body}
+            <div class="search-foot">
+              ${state.status === 'loading' && state.items.length > 0 ? 'Asking the source… ' : ''}${state.items.length > 0 ? `${state.items.length} ${state.items.length === 1 ? 'item' : 'items'} · ` : ''}Choose one to place it on the canvas · ↑ ↓ to move · Enter to choose · Esc to close
+            </div>
+          </div>
+        </div>`;
+    }
+
     function SearchPalette({ canvasId, onPick, onClose }) {
       const [q, setQ] = useState('');
       const [everywhere, setEverywhere] = useState(false);
@@ -2930,7 +3129,7 @@
     function App() {
       const [list, setList] = useState({ status: 'loading', items: [], error: null });
       const [canvasId, setCanvasId] = useState(() => location.hash.slice(1) || null);
-      const [doc, setDoc] = useState({ status: 'idle', canvas: null, nodes: [], stickies: [], files: [], links: [], error: null });
+      const [doc, setDoc] = useState({ status: 'idle', canvas: null, nodes: [], stickies: [], files: [], links: [], sources: [], error: null });
       const [view, setView] = useState({ x: 0, y: 0, k: 1 });
       const [heights, setHeights] = useState({});
       const [creating, setCreating] = useState({ busy: false, error: null, title: null });
@@ -2969,6 +3168,11 @@
       });
       const [titleEdit, setTitleEdit] = useState({ editing: false, busy: false, error: null, title: null });
       const [searchOpen, setSearchOpen] = useState(false);
+      const [sourceOn, setSourceOn] = useState(false);            // whether the server has a source configured
+      const [sourcePickerOpen, setSourcePickerOpen] = useState(false);
+      useEffect(() => {
+        api('/api/health').then((h) => setSourceOn(Boolean(h && h.source)), () => { /* no source button; nothing else depends on this */ });
+      }, []);
       const [jump, setJump] = useState(null);                     // { canvasId, type, id } a search result waiting to be shown
       const [found, setFound] = useState(null);                   // { id, n } the item to highlight for a moment
       const [capture, setCapture] = useState(null);               // null, or { busy, text } / { error, retry } for a link or pasted note being added
@@ -3040,7 +3244,7 @@
 
       const loadCanvas = useCallback(async (id) => {
         const seq = ++loadSeq.current;
-        setDoc({ status: 'loading', canvas: null, nodes: [], stickies: [], files: [], links: [], error: null });
+        setDoc({ status: 'loading', canvas: null, nodes: [], stickies: [], files: [], links: [], sources: [], error: null });
         setHeights({});
         setComposer(null);
         setRetries({});
@@ -3077,10 +3281,10 @@
           if (seq !== loadSeq.current) return; // a newer load has started
           fitWhenMeasured.current = true;
           setCollapsed(loadCollapsed(id));
-          setDoc({ status: 'ready', canvas: data.canvas, nodes: data.nodes, stickies: data.stickies || [], files: data.files || [], links: data.links || [], error: null });
+          setDoc({ status: 'ready', canvas: data.canvas, nodes: data.nodes, stickies: data.stickies || [], files: data.files || [], links: data.links || [], sources: data.sources || [], error: null });
         } catch (err) {
           if (seq !== loadSeq.current) return;
-          setDoc({ status: 'error', canvas: null, nodes: [], stickies: [], files: [], links: [], error: err.message });
+          setDoc({ status: 'error', canvas: null, nodes: [], stickies: [], files: [], links: [], sources: [], error: err.message });
         }
       }, []);
 
@@ -3090,7 +3294,7 @@
         if (list.status !== 'ready') return;
         if (!canvasId) {
           loadSeq.current++;
-          setDoc({ status: 'idle', canvas: null, nodes: [], stickies: [], files: [], links: [], error: null });
+          setDoc({ status: 'idle', canvas: null, nodes: [], stickies: [], files: [], links: [], sources: [], error: null });
           setComposer(null);
           return;
         }
@@ -3125,9 +3329,10 @@
         const fileRects = doc.files
           .filter((f) => !(f.node_id && hidden.has(f.node_id)))
           .map((f) => ({ ...stickyPosition(f, byId), w: FILE_W, h: stickyHeights[f.id] || FILE_H }))
-          .concat(doc.links.filter((l) => !(l.node_id && hidden.has(l.node_id))).map((l) => ({ ...stickyPosition(l, byId), w: FILE_W, h: stickyHeights[l.id] || FILE_H })));
+          .concat(doc.links.filter((l) => !(l.node_id && hidden.has(l.node_id))).map((l) => ({ ...stickyPosition(l, byId), w: FILE_W, h: stickyHeights[l.id] || FILE_H })))
+          .concat(doc.sources.filter((b) => !(b.node_id && hidden.has(b.node_id))).map((b) => ({ ...stickyPosition(b, byId), w: FILE_W, h: stickyHeights[b.id] || SOURCE_H })));
         setView(fitView(shown, heights, rect.width, rect.height, [...stickyRects, ...fileRects]));
-      }, [doc.nodes, doc.stickies, doc.files, doc.links, heights, stickyHeights, collapsed]);
+      }, [doc.nodes, doc.stickies, doc.files, doc.links, doc.sources, heights, stickyHeights, collapsed]);
 
       // Fit once after a canvas loads, as soon as every card has been measured.
       useEffect(() => {
@@ -3729,7 +3934,8 @@
         const fileRects = doc.files
           .filter((f) => !(f.node_id && hidden.has(f.node_id)))
           .map((f) => ({ ...stickyPosition(f, movedById), w: FILE_W, h: stickyHeights[f.id] || FILE_H }))
-          .concat(doc.links.filter((l) => !(l.node_id && hidden.has(l.node_id))).map((l) => ({ ...stickyPosition(l, movedById), w: FILE_W, h: stickyHeights[l.id] || FILE_H })));
+          .concat(doc.links.filter((l) => !(l.node_id && hidden.has(l.node_id))).map((l) => ({ ...stickyPosition(l, movedById), w: FILE_W, h: stickyHeights[l.id] || FILE_H })))
+          .concat(doc.sources.filter((b) => !(b.node_id && hidden.has(b.node_id))).map((b) => ({ ...stickyPosition(b, movedById), w: FILE_W, h: stickyHeights[b.id] || SOURCE_H })));
         return fitView(moved.filter((n) => !hidden.has(n.id)), heights, rect.width, rect.height, [...stickyRects, ...fileRects]);
       };
 
@@ -3831,7 +4037,7 @@
         clearTimeout(savedTimers.current[id]);
         setSaveState(id, { state: 'saving', error: null });
         try {
-          await api((q.kind === 'file' ? '/api/files/' : q.kind === 'link' ? '/api/links/' : '/api/stickies/') + id, { method: 'PATCH', body: JSON.stringify(body) });
+          await api((q.kind === 'file' ? '/api/files/' : q.kind === 'link' ? '/api/links/' : q.kind === 'source' ? '/api/sources/' : '/api/stickies/') + id, { method: 'PATCH', body: JSON.stringify(body) });
           q.inFlight = false;
           if (q.queued) { const next = q.queued; q.queued = null; return saveSticky(id, next); }
           setSaveState(id, { state: 'saved', error: null });
@@ -3981,8 +4187,11 @@
       const updateLink = (id, patch) => {
         setDoc((d) => ({ ...d, links: d.links.map((l) => (l.id === id ? { ...l, ...patch } : l)) }));
       };
-      const findBubble = (kind, id) => (kind === 'file' ? doc.files : kind === 'link' ? doc.links : doc.stickies).find((item) => item.id === id);
-      const updateLocal = (kind, id, patch) => (kind === 'file' ? updateFile(id, patch) : kind === 'link' ? updateLink(id, patch) : updateSticky(id, patch));
+      const updateSource = (id, patch) => {
+        setDoc((d) => ({ ...d, sources: d.sources.map((b) => (b.id === id ? { ...b, ...patch } : b)) }));
+      };
+      const findBubble = (kind, id) => (kind === 'file' ? doc.files : kind === 'link' ? doc.links : kind === 'source' ? doc.sources : doc.stickies).find((item) => item.id === id);
+      const updateLocal = (kind, id, patch) => (kind === 'file' ? updateFile(id, patch) : kind === 'link' ? updateLink(id, patch) : kind === 'source' ? updateSource(id, patch) : updateSticky(id, patch));
       const changeBubble = (kind, id, patch) => {
         updateLocal(kind, id, patch);
         saveSticky(id, patch, kind);
@@ -4294,9 +4503,10 @@
         fileDrag.current = null;
         setDraggingFile(null);
         if (d.moved) saveSticky(d.id, { x: d.x, y: d.y }, d.kind);
-        else if (e.type === 'pointerup') openFile(d.id);
+        else if (e.type === 'pointerup' && d.kind !== 'source') openFile(d.id);
       };
       const onLinkDragStart = (e, link) => onFileDragStart(e, link, 'link');
+      const onSourceDragStart = (e, source) => onFileDragStart(e, source, 'source');
 
       // -- Link bubbles ---------------------------------------------------------
 
@@ -4386,6 +4596,47 @@
           await api('/api/links/' + id, { method: 'DELETE' });
           setDoc((d) => ({ ...d, links: d.links.filter((l) => l.id !== id) }));
           setFileReaderId((current) => (current === id ? null : current));
+          setSaveState(id, null);
+          delete saveQueue.current[id];
+          cancelDeleteSticky(id);
+        } catch (err) {
+          setRemovals((m) => ({ ...m, [id]: { busy: false, error: err.message } }));
+        }
+      };
+
+      // -- Source bubbles -------------------------------------------------------
+
+      // Place a bubble for the chosen item: in the middle of the view, attached
+      // to the selected card if there is one.
+      const addSource = async (item, place, nodeId) => {
+        if (!doc.canvas) return;
+        const canvasId = doc.canvas.id;
+        const pos = resolvePlace(place, nodeId);
+        setCapture({ busy: true, text: 'Adding from the source…' });
+        try {
+          const made = await api(`/api/canvases/${canvasId}/sources`, {
+            method: 'POST',
+            body: JSON.stringify({ source_item_id: item.id, x: pos.x, y: pos.y, node_id: pos.nodeId }),
+          });
+          const { meta, ...bubble } = made;
+          if (meta) sourceMetaCache.set(bubble.id, Promise.resolve(meta));
+          setDoc((d) => (d.canvas && d.canvas.id === canvasId ? { ...d, sources: [...d.sources, bubble] } : d));
+          setCapture(null);
+        } catch (err) {
+          setCapture({ error: `Could not add “${item.title}”: ${err.message}`, retry: () => addSource(item, place, nodeId) });
+        }
+      };
+      const pickSource = (item) => {
+        setSourcePickerOpen(false);
+        const nodeId = selectedId && doc.nodes.some((n) => n.id === selectedId) ? selectedId : null;
+        addSource(item, centrePlace(FILE_W, SOURCE_H / 2), nodeId);
+      };
+      const deleteSource = async (id) => {
+        setRemovals((m) => ({ ...m, [id]: { busy: true, error: null } }));
+        try {
+          await api('/api/sources/' + id, { method: 'DELETE' });
+          setDoc((d) => ({ ...d, sources: d.sources.filter((b) => b.id !== id) }));
+          sourceMetaCache.delete(id);
           setSaveState(id, null);
           delete saveQueue.current[id];
           cancelDeleteSticky(id);
@@ -4492,6 +4743,9 @@
       const placedLinks = doc.links
         .filter((l) => !(l.node_id && hidden.has(l.node_id)))
         .map((l) => ({ l, ...stickyPosition(l, byId) }));
+      const placedSources = doc.sources
+        .filter((b) => !(b.node_id && hidden.has(b.node_id)))
+        .map((b) => ({ b, ...stickyPosition(b, byId) }));
       const readerFile = fileReaderId ? doc.files.find((f) => f.id === fileReaderId) : null;
       const readerLink = fileReaderId ? doc.links.find((l) => l.id === fileReaderId) : null;
       const storedBytes = doc.files.reduce((sum, f) => sum + f.size, 0);
@@ -4503,9 +4757,10 @@
         ...placedStickies.map(({ st, x, y }) => ({ key: st.id, x, y, w: STICKY_W, h: stickyHeights[st.id] || 120, fill: STICKY_LINE[st.color] || STICKY_LINE.yellow, opacity: 0.75 })),
         ...placedFiles.map(({ f, x, y }) => ({ key: f.id, x, y, w: FILE_W, h: stickyHeights[f.id] || FILE_H, fill: 'var(--muted)', opacity: 0.75 })),
         ...placedLinks.map(({ l, x, y }) => ({ key: l.id, x, y, w: FILE_W, h: stickyHeights[l.id] || FILE_H, fill: 'var(--file-link)', opacity: 0.75 })),
+        ...placedSources.map(({ b, x, y }) => ({ key: b.id, x, y, w: FILE_W, h: stickyHeights[b.id] || SOURCE_H, fill: 'var(--file-source)', opacity: 0.75 })),
       ];
       // Attached files: the same short dashed connector as attached stickies.
-      for (const { f, x, y } of [...placedFiles, ...placedLinks.map((p) => ({ f: p.l, x: p.x, y: p.y }))]) {
+      for (const { f, x, y } of [...placedFiles, ...placedLinks.map((p) => ({ f: p.l, x: p.x, y: p.y })), ...placedSources.map((p) => ({ f: p.b, x: p.x, y: p.y }))]) {
         const node = f.node_id ? byId.get(f.node_id) : null;
         if (!node || heights[node.id] === undefined) continue;
         const cardRect = { x: node.x, y: node.y, w: CARD_W, h: heights[node.id] };
@@ -4750,6 +5005,7 @@
             onChange=${(e) => { addFiles(Array.from(e.target.files || []), null); e.target.value = ''; }}
           />
           <button onClick=${onAddLink} disabled=${!ready || (capture && capture.busy)} title="Save a web page on the canvas with its readable text. You can also paste a web address onto the canvas.">+ Link</button>
+          ${sourceOn && html`<button onClick=${() => setSourcePickerOpen(true)} disabled=${!ready || (capture && capture.busy)} title="Place an item from the source on the canvas. Only a pointer to it is saved here; the transcript stays in the source.">+ Source</button>`}
           <button onClick=${runTidy} disabled=${!ready || doc.nodes.length === 0 || tidyBusy} title="Rearrange every card into a clean tree and save the positions">Tidy</button>
           <button
             class=${contextOpen ? 'on' : ''}
@@ -4807,7 +5063,7 @@
                 </svg>`}
           </button>
           <span class="zoom" title="Zoom level">${Math.round(view.k * 100)}%</span>
-          <button onClick=${fit} disabled=${!ready || (doc.nodes.length === 0 && doc.stickies.length === 0 && doc.files.length === 0 && doc.links.length === 0)}>Fit to screen</button>
+          <button onClick=${fit} disabled=${!ready || (doc.nodes.length === 0 && doc.stickies.length === 0 && doc.files.length === 0 && doc.links.length === 0 && doc.sources.length === 0)}>Fit to screen</button>
         </div>
 
         <div class="main">
@@ -4941,12 +5197,33 @@
                 onRefresh=${refreshLink}
                 ctx=${bubbleCtx(l)}
               />`)}
+            ${placedSources.map(({ b, x, y }) => html`
+              <${SourceBubble}
+                key=${b.id}
+                source=${b}
+                x=${x}
+                y=${y}
+                isDragging=${draggingFile === b.id}
+                onPath=${!!b.node_id && activePath.has(b.node_id)}
+                save=${stickySaves[b.id]}
+                removal=${removals[b.id]}
+                onHeight=${onStickyHeight}
+                onDragStart=${onSourceDragStart}
+                onDragMove=${onFileDragMove}
+                onDragEnd=${onFileDragEnd}
+                onAskDelete=${askDeleteSticky}
+                onCancelDelete=${cancelDeleteSticky}
+                onDelete=${deleteSource}
+                onRetrySave=${retryStickySave}
+              />`)}
             ${placedUploads.map(({ u, x, y }) => html`
               <${UploadBubble} key=${'upload-' + u.key} upload=${u} x=${x} y=${y} onRetry=${retryUpload} onDismiss=${dismissUpload} />`)}
             ${showGhost && html`<div class="ghost" style=${{ left: composer.x + 'px', top: composer.y + 'px' }}>New node</div>`}
           </div>
           ${searchOpen && html`
             <${SearchPalette} canvasId=${ready ? doc.canvas.id : null} onPick=${pickResult} onClose=${() => setSearchOpen(false)} />`}
+          ${sourcePickerOpen && html`
+            <${SourcePicker} onPick=${pickSource} onClose=${() => setSourcePickerOpen(false)} />`}
           ${overlay && html`<div class="overlay">${overlay}</div>`}
           ${ready && (attachPick
             ? html`<div class="toast"><span class="msg">Click a card to attach “${pickName}” to it</span><button onClick=${() => setAttachPick(null)}>Cancel</button></div>`
