@@ -23,7 +23,7 @@ Minimap: the small overview of the whole canvas in the bottom-right corner.
 Tidy layout: a one-off action that rearranges all cards into a clean tree and saves the positions.
 Pan: moving the viewport across the canvas without changing the zoom level.
 Theme: the page's colour scheme, dark or light; follows the operating system until chosen, then remembered in the browser.
-Bubble: any item placed on the canvas besides a node: a sticky, a file or a link.
+Bubble: any item placed on the canvas besides a node: a sticky, a file, a link or a source bubble.
 File bubble: an uploaded file shown on the canvas.
 Link bubble: a web page saved on the canvas with its readable text.
 Context item: any bubble that can be given to the AI.
@@ -34,3 +34,5 @@ Context chips: the small labels on a card showing what that node can see.
 What this node sees: the reader panel section listing a node's context items and whether each was included.
 Quick capture: pasting text, a link or an image straight onto the canvas.
 Folder: a named group of canvases in the sidebar.
+Source: an external app that serves transcripts to this app over a small read-only API.
+Source bubble: a bubble that points to one item in the source; it stores only the item's id and title, never the transcript.
